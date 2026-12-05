@@ -69,45 +69,141 @@ curl -X POST $API_URL/kinfin/partitions/status -d '{
 }' -H 'Content-type: application/json'
 ```
 
-When requesting partition tables generated with canonical partition labels, pass the
-`key_map` returned by `/kinfin/partitions/resolve` so the API can translate
-headers and label values back to the user supplied labels before applying
-selection, filters and sorting.
+## Translating subset labels with a `key_map`
 
-Partition labels (the keys of `partition_set` and of `key_map`) are validated
-by both `/kinfin/partitions/resolve` and the table endpoints. A label must:
+The dataset summary and table endpoints accept an optional `key_map` of the form
+`{"display_label": table_label}`. Here `table_label` is the subset label used in
+the stored result tables: the `tag` column of the summary table and the
+partition table file names (e.g. `clade.n16_vs_n15.partition.parquet`). The API
+translates fields, filters, sort keys and the partition `subset` from display
+labels to table labels, reads the table, and then renames the `tag` values (and
+any column names that contain a label) in the response to display labels.
+
+Table labels can be:
+
+- **strings**, for tables written with the user's own subset labels, which is
+  the current CLI output (e.g. tags `n16`, `out`):
+  `{"Filarial": "n16", "Outgroup": "out"}`
+- **non-negative integers**, for tables written with canonical labels, using the
+  `key_map` returned by `/kinfin/partitions/resolve`:
+  `{"n16": 0, "n15": 1, "out": 2, "n11": 3}`
+
+Include every subset in the `key_map`, and use the same label on both sides to
+keep a name unchanged (e.g. `{"out": "out"}`). A request is rejected if the
+translation would give two subsets the same name. For example,
+`{"n15": "n16"}` fails on a table that also has an unmapped `n15` subset.
+
+Labels on both sides of the `key_map` (and the keys of `partition_set` in
+`/kinfin/partitions/resolve`) must:
 
 - be a non-empty string of at most 128 characters with no leading/trailing
   whitespace or control characters
-- not contain `_` or `,` (these separate tokens in column names such as
-  `SC_n16` and separate requested fields)
+- not contain `_` or `,` (these separate tokens in column names and separate
+  requested fields) or `/` and `\` (labels are used in file names such as
+  `n16_vs_n15.partition`)
 - not match, case-insensitively, any table column name or alias, any
-  `_`-separated part of one (e.g. `OC`, `tag`, `singleton`, `count`), or the
-  keywords `all`, `default` and `remainder`
+  `_`-separated part of one (e.g. `OC`, `tag`, `singleton`, `count`), the
+  partition table column tokens `TG1`, `TG2`, `SP`, `mean`, `median`, `l2m`,
+  `pvalue`, `CT` and `CSP`, or the keywords `all`, `default` and `remainder`
 
-`key_map` values must be the unique non-negative integer IDs returned by
-`/kinfin/partitions/resolve`.
+Digit-only strings are treated as integer canonical IDs, and table labels must
+be unique. A partition `subset` may use `remainder` to request a
+`<label>_vs_remainder` table.
+
+### Partition tables
+
+In partition tables, the per-subset columns are named `TG1` and `TG2`
+(`SC_TG1`, `EC_mean_TG2`, `l2m_TG1_TG2`, …), not after the subset labels.
+`TG1` is the first subset in the file name and `TG2` the second. The CLI
+chooses that order (e.g. `n16_vs_n15`, not `n15_vs_n16`), so `subset` must be
+given in the same order or the table is not found. These columns are not yet
+listed in `column_descriptions.yaml`, so they cannot be requested in `fields`.
+
+### Runnable key map example
+
+[`keymap/`](keymap/) is a small self-contained fixture with its own
+`clustering.json`. It holds real output from the `src_new` CLI for the nematode
+test data, run twice:
+
+- `keymap_user_labels`: the `clade` column of `src_new/test/nematodes.config.csv`
+  as-is (`n16`, `n15`, `out`, `n11`), i.e. the current CLI output format
+- `keymap_canonical_labels`: the same config with those labels replaced by the
+  canonical IDs `0`, `1`, `2`, `3`
+
+The summary tables are complete. The partition tables (`n16_vs_n15` /
+`0_vs_1` and `n16_vs_remainder` / `0_vs_remainder`) keep 8 orthogroups each.
+Apart from the labels, the two runs are identical. To regenerate the fixture
+(the `taxid` column is dropped because NCBI taxonomy inference adds its own
+`clade` rank, which overwrites the config's `clade` column):
+
+```bash
+cd src_new
+cut -d, -f1,3,4 test/nematodes.config.csv > /tmp/nematodes.config.csv
+python src/main.py analysis -g test/nematodes.orthogroups.txt \
+    -c /tmp/nematodes.config.csv -P -L -X -d /tmp/kinfin_nematodes
+```
+
+For the canonical run, replace `n16`, `n15`, `out` and `n11` in the `clade`
+column with `0`, `1`, `2` and `3` first. `tests/test_api_keymap.py` runs the
+requests below against this fixture.
+
+Start the API on the fixture (`RESULTS_BASE_DIR` must be an absolute path):
+
+```bash
+export RESULTS_BASE_DIR=$PWD/src/api/examples/keymap
+export KINFIN_CLUSTERING_FILE=$RESULTS_BASE_DIR/clustering.json
+./src/main.py serve -p 8000
+```
+
+Request the summary table from the user-label tables with display labels:
+
+```bash
+API_URL=localhost:8000
+curl -X POST $API_URL/kinfin/datasets/table -d '{
+    "dataset_id": "keymap_user_labels",
+    "table_name": "summary",
+    "key_map": {"Filarial": "n16", "Onchocercid": "n15", "Outgroup": "out", "Clade III": "n11"},
+    "fields": ["tag", "SC", "OC_specific"],
+    "filters": [{"field": "tag", "op": "ne", "value": "Outgroup"}],
+    "sort_by": "OC_specific",
+    "sort_order": "desc"
+}' -H 'Content-type: application/json'
+```
+
+```json
+"table": [
+    {"tag": "Clade III", "SC": 10, "OC_specific": 1350},
+    {"tag": "Onchocercid", "SC": 4, "OC_specific": 257},
+    {"tag": "Filarial", "SC": 3, "OC_specific": 19}
+]
+```
+
+The canonical-label tables give the same rows with
+`"dataset_id": "keymap_canonical_labels"` and
+`"key_map": {"Filarial": 0, "Onchocercid": 1, "Outgroup": 2, "Clade III": 3}`.
+
+Request a partition table by display labels. This reads
+`clade.n16_vs_n15.partition.tsv`, or `clade.0_vs_1.partition.tsv` for the
+canonical fixture:
 
 ```bash
 curl -X POST $API_URL/kinfin/datasets/table -d '{
-    "dataset_id": "nematodes_v1.0",
-    "partition_id": "804b707a77993f0b",
-    "table_name": "summary",
-    "key_map": {"n16": 0, "n15": 1, "out": 2, "n11": 3},
-    "fields": ["tag", "SC_n16"],
-    "filters": [{"field": "tag", "op": "eq", "value": "n16"}],
-    "sort_by": "SC_n16"
+    "dataset_id": "keymap_user_labels",
+    "table_name": "partition",
+    "subset": ["Filarial", "Onchocercid"],
+    "key_map": {"Filarial": "n16", "Onchocercid": "n15", "Outgroup": "out", "Clade III": "n11"},
+    "fields": ["OT", "SC"],
+    "filters": [{"field": "OT", "op": "eq", "value": "absent"}]
 }' -H 'Content-type: application/json'
 ```
 
-```bash
-curl -X POST $API_URL/kinfin/partitions/resolve -d '{
-    "dataset_id": "nematodes_v1.0",
-    "partition_set": {
-        "out": ["CBRIG", "CELEG"],
-        "n11": ["DMEDI", "OOCHE2", "SLABI", "DIMMI", "TCALL", "OOCHE1", "WBANC1"],
-        "n15": ["LOA2", "BMALA", "BPAHA", "WBANC2"],
-        "n16": ["LSIGM", "AVITE", "EELAP"]
-    }
-}' -H 'Content-type: application/json'
+```json
+"table": [
+    {"OT": "absent", "SC": 1, "orthogroup_id": "OG0000054"},
+    {"OT": "absent", "SC": 3, "orthogroup_id": "OG0000057"}
+]
 ```
+
+Use `"subset": ["Filarial", "remainder"]` for the `n16_vs_remainder` table.
+The `GET /kinfin/datasets/{dataset_id}/summary` endpoint takes the same map as
+a JSON-encoded `key_map` query parameter.
