@@ -2,6 +2,7 @@ import asyncio
 import glob
 import json
 import os
+import re
 import shlex
 import sys
 import uuid
@@ -14,6 +15,54 @@ import pandas as pd
 import yaml
 
 from core.utils import check_file
+
+MAX_KEY_MAP_ENTRIES = 128
+MAX_KEY_MAP_LABEL_LENGTH = 128
+KEY_MAP_LABEL_COLUMNS = {
+    "label",
+    "tag",
+    "partition",
+    "partition_id",
+    "subset",
+    "subset_id",
+}
+# Keywords with special meaning in field requests or partition naming.
+RESERVED_FIELD_KEYWORDS = {"all", "default", "remainder"}
+# Label the CLI uses for "every other subset" in partition file names
+# (e.g. n16_vs_remainder.partition); valid in a request subset, not as a label.
+REMAINDER_LABEL = "remainder"
+# Column-name tokens written by the CLI in partition tables (e.g. SC_TG1,
+# EC_mean_TG2, l2m_TG1_TG2, CSP_TG1) that are not yet listed in
+# column_descriptions.yaml. TG1/TG2 are the two subsets in file-name order.
+CLI_PARTITION_COLUMN_TOKENS = {
+    "TG1",
+    "TG2",
+    "SP",
+    "mean",
+    "median",
+    "l2m",
+    "pvalue",
+    "CT",
+    "CSP",
+}
+# "_" delimits label tokens in column names (e.g. SC_n16), "," separates
+# requested fields and labels are used in artifact file names (e.g.
+# n15_vs_n16.partition), so none of these may appear in a partition label.
+DISALLOWED_LABEL_CHARACTERS = {"_", ",", "/", "\\"}
+FILTER_OPERATIONS = {
+    "eq",
+    "ne",
+    "lt",
+    "gt",
+    "lte",
+    "gte",
+    "in",
+    "not_in",
+    "contains",
+    "not_contains",
+    "is_null",
+    "not_null",
+}
 
 
 def read_status(status_file):
@@ -318,6 +367,361 @@ def resolve_requested_columns(
     return columns
 
 
+def reserved_partition_labels() -> set[str]:
+    """
+    Build the lower-cased denylist of words that cannot be used as user-supplied
+    partition labels.
+
+    Key-map translation swaps whole underscore-delimited tokens in column names
+    (e.g. ``SC_0`` <-> ``SC_n16``) and in requested fields, so a user label that
+    matches a column name, alias or any token of one (e.g. ``OC``, ``tag``,
+    ``singleton``) would be rewritten when fields, filters and sort keys are
+    translated back to canonical IDs, breaking column selection.
+
+    Returns:
+    - set[str]: Reserved labels, lower-cased.
+    """
+    reserved = {word.lower() for word in RESERVED_FIELD_KEYWORDS}
+    reserved.update(token.lower() for token in CLI_PARTITION_COLUMN_TOKENS)
+    names = set(KEY_MAP_LABEL_COLUMNS)
+    for table in COLUMN_DESCRIPTIONS.get("tables", {}).values():
+        for column_name, details in table.get("columns", {}).items():
+            names.add(column_name)
+            names.update(details.get("aliases", []) or [])
+    for name in names:
+        name = str(name).lower()
+        reserved.add(name)
+        reserved.update(token for token in name.split("_") if token)
+    return reserved
+
+
+def validate_partition_label(label: Any) -> str:
+    """
+    Validate a single user-supplied partition label.
+
+    Parameters:
+    - label [Any]: The label to validate.
+
+    Returns:
+    - str: The label as a string.
+
+    Raises:
+    - ValueError: If the label is empty, too long, contains a disallowed
+      character or is a reserved word.
+    """
+    if not isinstance(label, str):
+        raise ValueError(f"Partition label {label!r} must be a string.")
+    if not label or label != label.strip():
+        raise ValueError(
+            f"Partition label {label!r} must be non-empty with no leading or "
+            "trailing whitespace."
+        )
+    if len(label) > MAX_KEY_MAP_LABEL_LENGTH:
+        raise ValueError(
+            f"Partition label {label!r} must be {MAX_KEY_MAP_LABEL_LENGTH} "
+            "characters or fewer."
+        )
+    if bad_chars := sorted(set(label) & DISALLOWED_LABEL_CHARACTERS):
+        raise ValueError(
+            f"Partition label {label!r} must not contain {bad_chars}; these are "
+            "used to separate column names and fields."
+        )
+    if any(not char.isprintable() for char in label):
+        raise ValueError(
+            f"Partition label {label!r} must not contain control characters."
+        )
+    if label.lower() in reserved_partition_labels():
+        raise ValueError(
+            f"Partition label {label!r} is reserved because it matches a table "
+            "column name or keyword; please choose a different label."
+        )
+    return label
+
+
+def validate_partition_labels(labels: Iterable[Any]) -> None:
+    """
+    Validate a collection of user-supplied partition labels.
+
+    Parameters:
+    - labels [Iterable[Any]]: The labels to validate.
+
+    Raises:
+    - ValueError: If any label is invalid (see ``validate_partition_label``).
+    """
+    for label in labels:
+        validate_partition_label(label)
+
+
+def validate_key_map(
+    key_map: dict[str, int | str] | None,
+) -> dict[str, int | str] | None:
+    """
+    Validate and normalise a partition key map.
+
+    The key map has the form ``{"display_label": table_label}``, where
+    ``table_label`` is the subset label used in the stored result tables
+    (in the ``tag`` column and in column names such as ``SC_<label>``):
+
+    - a non-negative integer canonical ID, as returned by
+      /kinfin/partitions/resolve for canonicalised output (e.g. ``{"n16": 0}``)
+    - or a string label, for output generated directly from the user's own
+      labels (e.g. ``{"Filarial": "n16"}``). Use the same label on both sides
+      to keep a subset's name unchanged (e.g. ``{"out": "out"}``).
+
+    Both sides are checked with ``validate_partition_label`` so neither can
+    collide with a table column name, and table labels must be unique so the
+    translation can be reversed. Digit-only strings are treated as integer IDs.
+
+    Parameters:
+    - key_map [dict[str, int | str] | None]: The key map to validate.
+
+    Returns:
+    - dict[str, int | str] | None: The normalised key map, or None if empty.
+
+    Raises:
+    - ValueError: If the key map is invalid.
+    """
+    if not key_map:
+        return None
+    if not isinstance(key_map, dict):
+        raise ValueError("key_map must be an object")
+    if len(key_map) > MAX_KEY_MAP_ENTRIES:
+        raise ValueError(
+            f"key_map must contain no more than {MAX_KEY_MAP_ENTRIES} entries"
+        )
+    normalised_key_map: dict[str, int | str] = {}
+    seen_table_labels: set[str] = set()
+    for display_label, table_label in key_map.items():
+        validate_partition_label(display_label)
+        if isinstance(table_label, str) and table_label.isdigit():
+            table_label = int(table_label)
+        if isinstance(table_label, bool) or not isinstance(table_label, (int, str)):
+            raise ValueError(
+                f"key_map value for {display_label!r} must be a non-negative "
+                "integer canonical ID or a string table label"
+            )
+        if isinstance(table_label, int):
+            if table_label < 0:
+                raise ValueError(
+                    f"key_map value for {display_label!r} must be a non-negative "
+                    "integer canonical ID or a string table label"
+                )
+        else:
+            try:
+                validate_partition_label(table_label)
+            except ValueError as e:
+                raise ValueError(
+                    f"key_map value for {display_label!r} is not a valid table "
+                    f"label: {e}"
+                ) from e
+        if str(table_label) in seen_table_labels:
+            raise ValueError("key_map table labels must be unique")
+        seen_table_labels.add(str(table_label))
+        normalised_key_map[display_label] = table_label
+    return normalised_key_map
+
+
+def parse_key_map_query(key_map: Optional[str]) -> Optional[Dict[str, int | str]]:
+    """
+    Parse and validate a JSON-encoded key map passed as a query parameter.
+
+    Parameters:
+    - key_map [str | None]: JSON object string, e.g. '{"n16": 0, "out": 1}'.
+
+    Returns:
+    - dict[str, int | str] | None: The validated key map, or None if not
+      provided.
+
+    Raises:
+    - ValueError: If the value is not a valid JSON object or key map.
+    """
+    if not key_map:
+        return None
+    try:
+        parsed = json.loads(key_map)
+    except json.JSONDecodeError as e:
+        raise ValueError("key_map must be valid JSON") from e
+    if not isinstance(parsed, dict):
+        raise ValueError("key_map must be a JSON object")
+    return validate_key_map(parsed)
+
+
+def key_map_replacements(
+    key_map: dict[str, int | str] | None,
+    *,
+    reverse: bool = False,
+) -> dict[str, str]:
+    key_map = validate_key_map(key_map)
+    if not key_map:
+        return {}
+    if reverse:
+        return {
+            str(user_key): str(canonical_key)
+            for user_key, canonical_key in key_map.items()
+        }
+    return {
+        str(canonical_key): str(user_key) for user_key, canonical_key in key_map.items()
+    }
+
+
+def keymap_token_pattern(replacements: dict[str, str]) -> re.Pattern:
+    """
+    Compile a pattern matching any replacement key as a whole
+    underscore-delimited token (e.g. ``0`` in ``SC_0`` but not in ``SC_10``).
+    """
+    # Longest keys first so that e.g. "10" is preferred over "1".
+    keys = sorted(replacements, key=len, reverse=True)
+    return re.compile(rf"(?:(?<=_)|^)({'|'.join(re.escape(k) for k in keys)})(?=_|$)")
+
+
+def replace_keymap_tokens(
+    value: str,
+    replacements: dict[str, str],
+    pattern: re.Pattern | None = None,
+) -> str:
+    if not replacements:
+        return value
+    pattern = pattern or keymap_token_pattern(replacements)
+    return pattern.sub(lambda match: replacements[match.group(1)], value)
+
+
+def raise_keymap_collision(renamed: dict[Any, str]) -> None:
+    """
+    Raise a ValueError describing table labels that a key map would merge.
+
+    Parameters:
+    - renamed [dict[Any, str]]: Mapping of original names to translated names.
+    """
+    targets: dict[str, list[str]] = {}
+    for original, translated in renamed.items():
+        targets.setdefault(translated, []).append(str(original))
+    collisions = {
+        target: sorted(originals)
+        for target, originals in targets.items()
+        if len(originals) > 1
+    }
+    raise ValueError(
+        f"key_map translation would merge table labels {collisions}; a display "
+        "label matches a table label that is not in the key_map. Include every "
+        "subset in the key_map (use the same label on both sides to keep a name)."
+    )
+
+
+def translate_keymap_labels(
+    value: Any,
+    key_map: dict[str, int | str] | None,
+    *,
+    reverse: bool = False,
+) -> Any:
+    """
+    Translate table partition labels to display labels using a partition key map.
+
+    Key maps have the form ``{"display_label": table_label}`` (see
+    ``validate_key_map``). By default this function translates table labels to
+    display labels. With ``reverse=True`` it translates display labels to
+    table labels.
+
+    When given a DataFrame, column names and the values of label columns (e.g.
+    ``tag``) are translated. A ValueError is raised if the translation would
+    merge two distinct labels, e.g. ``{"n15": "n16"}`` applied to a table that
+    also contains an unmapped ``n15`` subset.
+    """
+    replacements = key_map_replacements(key_map, reverse=reverse)
+    if not replacements:
+        return value
+    # Validate and compile once, then reuse for every column name and cell.
+    pattern = keymap_token_pattern(replacements)
+
+    def translate(item: Any) -> Any:
+        if isinstance(item, str):
+            return replace_keymap_tokens(item, replacements, pattern)
+        if isinstance(item, list):
+            return [translate(i) for i in item]
+        if isinstance(item, tuple):
+            return tuple(translate(i) for i in item)
+        if isinstance(item, dict):
+            return {translate(k): translate(v) for k, v in item.items()}
+        return item
+
+    if isinstance(value, pd.DataFrame):
+        renamed_columns = {column: translate(column) for column in value.columns}
+        if len(set(renamed_columns.values())) < len(renamed_columns):
+            raise_keymap_collision(renamed_columns)
+        translated = value.rename(columns=renamed_columns)
+        for column in translated.columns:
+            if str(column).lower() in KEY_MAP_LABEL_COLUMNS:
+                original_labels = {
+                    str(cell) for cell in translated[column] if pd.notna(cell)
+                }
+                renamed_labels = {label: translate(label) for label in original_labels}
+                if len(set(renamed_labels.values())) < len(renamed_labels):
+                    raise_keymap_collision(renamed_labels)
+                translated[column] = translated[column].map(
+                    lambda cell: renamed_labels[str(cell)] if pd.notna(cell) else cell
+                )
+        return translated
+
+    return translate(value)
+
+
+def translate_keymap_field(
+    field_name: str,
+    key_map: dict[str, int | str] | None,
+    *,
+    reverse: bool = False,
+) -> str:
+    return translate_keymap_labels(field_name, key_map, reverse=reverse)
+
+
+def translate_keymap_fields(
+    field_names: list[str] | str | None,
+    key_map: dict[str, int | str] | None,
+    *,
+    reverse: bool = False,
+) -> list[str] | str | None:
+    if field_names is None:
+        return None
+    if isinstance(field_names, str):
+        return translate_keymap_field(field_names, key_map, reverse=reverse)
+    return [
+        translate_keymap_field(field_name, key_map, reverse=reverse)
+        for field_name in field_names
+    ]
+
+
+def dynamic_column_base(
+    column_name: str, key_map: dict[str, int | str] | None
+) -> str | None:
+    """
+    Return the registered base column (e.g. ``SC``) of a per-subset column name
+    such as ``SC_Filarial``, or None if the name contains no key map label.
+
+    A name counts as dynamic when any ``_``-separated token after the base is a
+    display label from the key map, including identity entries such as
+    ``{"n15": "n15"}`` where the reverse translation leaves the name unchanged.
+    """
+    replacements = key_map_replacements(key_map, reverse=True)
+    if not replacements or "_" not in column_name:
+        return None
+    base, suffix = column_name.split("_", 1)
+    if not keymap_token_pattern(replacements).search(suffix):
+        return None
+    return base
+
+
+def is_registered_or_keymap_dynamic_column(
+    table_name: str,
+    column_name: str,
+    key_map: dict[str, int | str] | None = None,
+) -> bool:
+    registry = load_column_registry(table_name).get("columns", {})
+    if column_name in registry:
+        return True
+    if base_column := dynamic_column_base(column_name, key_map):
+        return base_column in registry
+    return False
+
+
 def build_filter_spec(
     table_name: str,
     field: str,
@@ -403,11 +807,31 @@ def check_operation_validity(
     # use field type to determine valid operations
     field_type = registry["columns"][field].get("type", "string")
     if field_type == "string":
-        return op in {"eq", "ne", "in", "not_in", "contains", "not_contains"}
+        return op in {
+            "eq",
+            "ne",
+            "in",
+            "not_in",
+            "contains",
+            "not_contains",
+            "is_null",
+            "not_null",
+        }
     elif field_type in ["integer", "float"]:
-        return op in {"eq", "ne", "lt", "gt", "lte", "gte", "in", "not_in"}
+        return op in {
+            "eq",
+            "ne",
+            "lt",
+            "gt",
+            "lte",
+            "gte",
+            "in",
+            "not_in",
+            "is_null",
+            "not_null",
+        }
     else:
-        return op in {"eq", "ne", "in", "not_in"}
+        return op in {"eq", "ne", "in", "not_in", "is_null", "not_null"}
 
 
 def apply_filters_to_frame(
@@ -428,14 +852,24 @@ def apply_filters_to_frame(
     """
     for f in filters:
         field = f["field"]
-        normalised_field = canonicalise_column_names(table_name, field)
-        if isinstance(normalised_field, list):
-            normalised_field = normalised_field[0]
         op = f["op"]
-        if not check_operation_validity(table_name, normalised_field, op):
-            raise ValueError(
-                f"Operation '{op}' is not valid for field '{field}' in table '{table_name}'."
-            )
+        try:
+            normalised_field = canonicalise_column_names(table_name, field)
+            if isinstance(normalised_field, list):
+                normalised_field = normalised_field[0]
+        except ValueError:
+            if field not in df.columns:
+                raise
+            normalised_field = field
+            if op not in FILTER_OPERATIONS:
+                raise ValueError(
+                    f"Operation '{op}' is not valid for field '{field}' in table '{table_name}'."
+                )
+        else:
+            if not check_operation_validity(table_name, normalised_field, op):
+                raise ValueError(
+                    f"Operation '{op}' is not valid for field '{field}' in table '{table_name}'."
+                )
         value = f["value"]
         if op == "eq":
             df = df[df[normalised_field] == value]
@@ -635,10 +1069,12 @@ def get_partition_artifact_dir(
         raise ValueError(
             f"Partition '{partition_name}' for dataset '{dataset_id}' is not ready. Current state: {normalized_state}"
         )
-    if artifact_dir := status.get("artifact_dir"):
-        if os.path.isabs(artifact_dir):
-            return artifact_dir
-        return os.path.join(get_dataset_artifact_root(dataset_id), artifact_dir)
+    # Use a separate name so a missing "artifact_dir" key does not overwrite
+    # artifact_dir with None before the output_name fallback below.
+    if status_artifact_dir := status.get("artifact_dir"):
+        if os.path.isabs(status_artifact_dir):
+            return status_artifact_dir
+        return os.path.join(get_dataset_artifact_root(dataset_id), status_artifact_dir)
     if output_name := status.get("output_name"):
         return os.path.join(artifact_dir, output_name)
     else:
