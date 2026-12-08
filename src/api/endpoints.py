@@ -41,12 +41,16 @@ from api.utils import (
     get_partition_artifact_path,
     get_partition_status_dir,
     get_partition_status_path,
+    get_dataset_info,
+    get_submitted_partition_paths,
     initialising_status_is_active,
+    mark_stale_run,
     normalise_field_list,
     normalise_run_state,
     parse_key_map_query,
     partition_claim_is_active,
     partition_selection_to_id,
+    partition_submission_action,
     read_json_file,
     read_run_status_file,
     read_status,
@@ -55,6 +59,8 @@ from api.utils import (
     run_cli_command,
     run_dataset_init_command,
     sort_and_paginate_result,
+    start_partition_run,
+    submitted_partition_config_rows,
     translate_keymap_fields,
     utc_timestamp,
     validate_key_map,
@@ -66,7 +72,7 @@ from api.utils import (
 )
 from core.utils import check_file
 
-from .config.limits import LIMIT_INIT, LIMIT_STANDARD
+from .config.limits import LIMIT_INIT, LIMIT_STANDARD, LIMIT_SUBMIT
 from .core.limiter import limiter
 
 LOGGER = logging.getLogger("uvicorn.error")
@@ -1595,6 +1601,194 @@ async def resolve_partition_set(payload: PartitionResolveRequest, request: Reque
             ).model_dump(),
             status_code=500,
         )
+
+
+class PartitionSubmitRequest(BaseModel):
+    dataset_id: str = Field(..., description="Dataset id")
+    partition_set: Dict[str, List[str]] = Field(
+        ..., description="Dictionary mapping partition names to lists of sample IDs"
+    )
+
+
+# Keep references to background runs so they are not garbage collected.
+BACKGROUND_TASKS: set = set()
+
+SUBMIT_RUN_LABEL = "Partition"
+
+
+@router.post("/kinfin/partitions/submit", response_model=ResponseSchema)
+@limiter.limit(LIMIT_SUBMIT)
+async def submit_partition_set(payload: PartitionSubmitRequest, request: Request):
+    """
+    Submits a partition set for analysis.
+
+    The partition set is resolved to its canonical partition ID. A new CLI run
+    is only started if the partition has no result, its result has expired or
+    its last run failed with a transient error. A file lock on the partition
+    makes sure that near-simultaneous submissions start at most one run.
+    """
+
+    def respond(status_code, message, data=None, error=None):
+        return JSONResponse(
+            content=ResponseSchema(
+                status="error" if status_code >= 400 else "success",
+                message=message,
+                data=data,
+                error=error,
+                query=str(request.url),
+            ).model_dump(),
+            status_code=status_code,
+        )
+
+    def partition_data(status, submitted, state=None):
+        return {
+            "dataset_id": dataset_id,
+            "partition_id": partition_id,
+            "key_map": key_map,
+            "submitted": submitted,
+            "status": state or normalise_run_state(status.get("state", "missing")),
+            "message": status.get("message", ""),
+            "updated_at": status.get("updated_at"),
+            "expires_at": status.get("expires_at"),
+        }
+
+    def existing_run_response(action, status):
+        if action == "ready":
+            return respond(
+                200,
+                "Partition analysis is already available.",
+                partition_data(status, submitted=False),
+            )
+        if action == "queued":
+            return respond(
+                202,
+                "Partition analysis is already queued.",
+                partition_data(status, submitted=False, state="initialising"),
+            )
+        error = status.get("error") if isinstance(status.get("error"), dict) else {}
+        data = partition_data(status, submitted=False)
+        data["error"] = {
+            key: error[key] for key in ("code", "message", "exit_code") if key in error
+        }
+        return respond(
+            409,
+            "Previous partition analysis failed and will not be resubmitted.",
+            data,
+            error=error.get("message") or status.get("message", ""),
+        )
+
+    try:
+        dataset_id = payload.dataset_id
+        partition_set = payload.partition_set
+
+        dataset_info = get_dataset_info(dataset_id)
+        if not dataset_info:
+            return respond(
+                404, f"Invalid dataset_id: {dataset_id}", error="Dataset not found"
+            )
+        if not partition_set:
+            return respond(
+                400,
+                "Invalid partition set",
+                error="partition_set must contain at least one partition.",
+            )
+        try:
+            validate_partition_labels(partition_set.keys())
+        except ValueError as e:
+            return respond(400, "Invalid partition set", error=str(e))
+        if dataset_info.get("valid_members"):
+            is_valid, error_message = validate_partition_dict(dataset_id, partition_set)
+        else:
+            is_valid, error_message = validate_partition_set_shape(partition_set)
+        if not is_valid:
+            return respond(400, "Invalid partition set", error=error_message)
+
+        partition_id, key_map = partition_selection_to_id(partition_set)
+        try:
+            paths = get_submitted_partition_paths(dataset_id, partition_id)
+        except (OSError, ValueError) as e:
+            return respond(
+                400, "Partition analysis could not be submitted.", error=str(e)
+            )
+        status_path = paths["status_path"]
+
+        status = read_run_status_file(dataset_id, partition_id)
+        if initialising_status_is_active(status) or partition_claim_is_active(
+            status_path
+        ):
+            return existing_run_response("queued", status)
+        if normalise_run_state(status.get("state", "missing")) == "initialising":
+            status = mark_stale_run(
+                status_path, status, "Partition analysis was abandoned."
+            )
+
+        action = partition_submission_action(status, os.path.exists(status_path))
+        if action != "submit":
+            return existing_run_response(action, status)
+
+        run_id = acquire_partition_claim(status_path)
+        if not run_id:
+            return existing_run_response(
+                "queued", read_run_status_file(dataset_id, partition_id)
+            )
+
+        try:
+            # Another request may have run to completion between reading the
+            # status and taking the claim, so check again while holding it.
+            status = read_run_status_file(dataset_id, partition_id)
+            action = partition_submission_action(status, os.path.exists(status_path))
+            if action != "submit":
+                release_partition_claim(status_path, run_id)
+                return existing_run_response(action, status)
+
+            config_rows = submitted_partition_config_rows(
+                dataset_id, partition_set, key_map, paths["artifact_file_prefix"]
+            )
+            try:
+                command, started_at = start_partition_run(
+                    dataset_id=dataset_id,
+                    dataset_info=dataset_info,
+                    partition_id=partition_id,
+                    run_id=run_id,
+                    paths=paths,
+                    config_rows=config_rows,
+                    run_name=partition_id,
+                    label=SUBMIT_RUN_LABEL,
+                )
+            except (FileNotFoundError, OSError, ValueError) as e:
+                return respond(
+                    400, "Partition analysis could not be submitted.", error=str(e)
+                )
+
+            task = asyncio.create_task(
+                run_dataset_init_command(
+                    command=command,
+                    status_path=status_path,
+                    dataset_id=dataset_id,
+                    partition_id=partition_id,
+                    run_id=run_id,
+                    output_name=paths["output_name"],
+                    artifact_dir=paths["artifact_dir"],
+                    artifact_file_prefix=paths["artifact_file_prefix"],
+                    started_at=started_at,
+                    run_name=partition_id,
+                    label=SUBMIT_RUN_LABEL,
+                )
+            )
+        except Exception:
+            release_partition_claim(status_path, run_id)
+            raise
+        BACKGROUND_TASKS.add(task)
+        task.add_done_callback(BACKGROUND_TASKS.discard)
+
+        queued_status = read_run_status_file(dataset_id, partition_id)
+        return respond(
+            202,
+            "Partition analysis has been submitted.",
+            partition_data(queued_status, submitted=True, state="initialising"),
+        )
+    except Exception as e:
+        return respond(500, "Internal Server Error", error=str(e))
 
 
 @router.get(

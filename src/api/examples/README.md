@@ -69,6 +69,58 @@ curl -X POST $API_URL/kinfin/partitions/status -d '{
 }' -H 'Content-type: application/json'
 ```
 
+## Submitting a partition set for analysis
+
+`POST /kinfin/partitions/submit` takes the same `dataset_id` and `partition_set`
+as `/kinfin/partitions/resolve`, resolves it to a `partition_id` and starts a CLI
+run if one is needed:
+
+```bash
+curl -X POST $API_URL/kinfin/partitions/submit -d '{
+    "dataset_id": "nematodes_v1.0",
+    "partition_set": {
+        "Filarial": ["LSIGM", "AVITE", "EELAP"],
+        "Outgroup": ["CBRIG", "CELEG"]
+    }
+}' -H 'Content-type: application/json'
+```
+
+The response `data` holds `partition_id`, `key_map`, `status` and `submitted`
+(whether this request started a run). Then poll the partition status endpoint.
+
+| Existing partition state | Response | `submitted` |
+| --- | --- | --- |
+| none, `expired`, or `expires_at` has passed | `202`, new run queued | `true` |
+| `error` with a transient code (`timeout`, `start_failed`, `setup_failed`, `stale_initialising`) | `202`, new run queued | `true` |
+| `initialising`/`running`, or another request holds the claim | `202`, existing run | `false` |
+| `ready`/`completed` | `200` | `false` |
+| `error` with any other code (e.g. `cli_failed`), or an unreadable status file | `409`, previous error in `data.error` | `false` |
+
+The partition set is always validated: labels follow the rules below, and
+members are checked against `valid_members` when the dataset defines them. An
+`initialising` run that has had no update for `KINFIN_INIT_STALE_SECONDS` is
+recorded as a `stale_initialising` error and resubmitted.
+
+A partition is never submitted twice at the same time. A request must first
+create `status.json.lock` in the partition directory (an exclusive file
+create), and checks the status again once it holds the lock. The lock is
+released when the run finishes.
+
+Because the `partition_id` does not depend on the subset labels, the CLI config
+uses the canonical labels (`0`, `1`, ...) in a column named `partition`, so the
+result tables have canonical tags and are read with the integer `key_map`.
+Sample IDs are written with the dataset's spelling from `valid_members`. Each
+run writes to `<artifact_root>/partitions/<partition_id>/` (the CLI clears its
+output directory), with tables in `partition/partition/` under that directory.
+Set `submit_artifact_file_prefix` on a dataset to change the column name and
+file prefix.
+
+The command is built in the same way as for `/kinfin/datasets/{dataset_id}/init`,
+including `KINFIN_INIT_COMMAND`. Runs execute one at a time per API process by
+default (`KINFIN_MAX_CONCURRENT_RUNS`), because concurrent `src_new` runs from
+the same working directory share `.kinfin.pickle`. Submissions are rate limited
+by `KINFIN_LIMIT_SUBMIT` (default `10/minute`).
+
 ## Translating subset labels with a `key_map`
 
 The dataset summary and table endpoints accept an optional `key_map` of the form

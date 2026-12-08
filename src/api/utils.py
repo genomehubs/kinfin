@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 import sys
+import time
 import uuid
 from collections import defaultdict
 from datetime import datetime
@@ -1610,8 +1611,15 @@ def partition_claim_is_active(status_path: str) -> bool:
     created_at = parse_utc_timestamp(lock.get("created_at"))
     if created_at:
         age = (datetime.utcnow() - created_at).total_seconds()
-        if age <= init_stale_seconds():
-            return True
+    else:
+        # The lock may have just been created and not yet written, so fall
+        # back to the file's age rather than treating it as stale.
+        try:
+            age = time.time() - os.path.getmtime(lock_path)
+        except FileNotFoundError:
+            return False
+    if age <= init_stale_seconds():
+        return True
     try:
         os.unlink(lock_path)
     except FileNotFoundError:
@@ -1803,6 +1811,37 @@ async def run_dataset_init_command(
     artifact_dir: str,
     artifact_file_prefix: str,
     started_at: str,
+    run_name: str = "default",
+    label: str = "Default partition",
+):
+    async with cli_run_semaphore():
+        await _run_partition_command(
+            command=command,
+            status_path=status_path,
+            dataset_id=dataset_id,
+            partition_id=partition_id,
+            run_id=run_id,
+            output_name=output_name,
+            artifact_dir=artifact_dir,
+            artifact_file_prefix=artifact_file_prefix,
+            started_at=started_at,
+            run_name=run_name,
+            label=label,
+        )
+
+
+async def _run_partition_command(
+    command: list[str],
+    status_path: str,
+    dataset_id: str,
+    partition_id: str,
+    run_id: str,
+    output_name: str,
+    artifact_dir: str,
+    artifact_file_prefix: str,
+    started_at: str,
+    run_name: str,
+    label: str,
 ):
     try:
         process = await asyncio.create_subprocess_exec(
@@ -1832,12 +1871,12 @@ async def run_dataset_init_command(
                 run_id,
                 {
                     "schema_version": 1,
-                    "run_name": "default",
+                    "run_name": run_name,
                     "dataset_id": dataset_id,
                     "partition_id": partition_id,
                     "run_id": run_id,
                     "state": "error",
-                    "message": "Default partition analysis timed out.",
+                    "message": f"{label} analysis timed out.",
                     "started_at": started_at,
                     "updated_at": finished_at,
                     "finished_at": finished_at,
@@ -1865,12 +1904,12 @@ async def run_dataset_init_command(
                 run_id,
                 {
                     "schema_version": 1,
-                    "run_name": "default",
+                    "run_name": run_name,
                     "dataset_id": dataset_id,
                     "partition_id": partition_id,
                     "run_id": run_id,
                     "state": "ready",
-                    "message": "Default partition analysis completed successfully.",
+                    "message": f"{label} analysis completed successfully.",
                     "started_at": started_at,
                     "updated_at": finished_at,
                     "finished_at": finished_at,
@@ -1888,12 +1927,12 @@ async def run_dataset_init_command(
             run_id,
             {
                 "schema_version": 1,
-                "run_name": "default",
+                "run_name": run_name,
                 "dataset_id": dataset_id,
                 "partition_id": partition_id,
                 "run_id": run_id,
                 "state": "error",
-                "message": "Default partition analysis failed.",
+                "message": f"{label} analysis failed.",
                 "started_at": started_at,
                 "updated_at": finished_at,
                 "finished_at": finished_at,
@@ -1919,12 +1958,12 @@ async def run_dataset_init_command(
             run_id,
             {
                 "schema_version": 1,
-                "run_name": "default",
+                "run_name": run_name,
                 "dataset_id": dataset_id,
                 "partition_id": partition_id,
                 "run_id": run_id,
                 "state": "error",
-                "message": "Default partition analysis failed to start.",
+                "message": f"{label} analysis failed to start.",
                 "started_at": started_at,
                 "updated_at": failed_at,
                 "finished_at": failed_at,
@@ -1938,3 +1977,245 @@ async def run_dataset_init_command(
             },
         )
         release_partition_claim(status_path, run_id)
+
+
+_CLI_RUN_SEMAPHORE: asyncio.Semaphore | None = None
+
+
+def max_concurrent_runs() -> int:
+    return max(1, int(os.getenv("KINFIN_MAX_CONCURRENT_RUNS", "1")))
+
+
+def cli_run_semaphore() -> asyncio.Semaphore:
+    """
+    Limits how many CLI analyses this API process runs at once.
+
+    The src_new CLI keeps its working-directory map in `.kinfin.pickle` in the
+    current directory and deletes it on exit, so concurrent runs from the same
+    directory break each other. Runs therefore default to one at a time; later
+    runs wait here with their status left as "initialising".
+    """
+    global _CLI_RUN_SEMAPHORE
+    if _CLI_RUN_SEMAPHORE is None:
+        _CLI_RUN_SEMAPHORE = asyncio.Semaphore(max_concurrent_runs())
+    return _CLI_RUN_SEMAPHORE
+
+
+# --- Partition submission helpers (/kinfin/partitions/submit) ---
+
+# Error codes from a previous run that justify submitting the same partition
+# again. Any other error (e.g. the CLI exiting non-zero) is expected to recur
+# for the same input, so it is reported instead of re-running the analysis.
+TRANSIENT_RUN_ERROR_CODES = frozenset(
+    {"timeout", "start_failed", "setup_failed", "stale_initialising"}
+)
+SUBMIT_ARTIFACT_FILE_PREFIX = "partition"
+
+
+def get_dataset_info(dataset_id: str) -> dict | None:
+    """Looks up a dataset at call time (DATASETS is rebound by load_datasets)."""
+    return DATASETS.get(dataset_id)
+
+
+def status_is_expired(status: dict) -> bool:
+    if normalise_run_state(status.get("state", "missing")) == "expired":
+        return True
+    expires_at = parse_utc_timestamp(status.get("expires_at"))
+    return expires_at is not None and expires_at <= datetime.utcnow()
+
+
+def status_error_code(status: dict) -> str | None:
+    error = status.get("error")
+    return error.get("code") if isinstance(error, dict) else None
+
+
+def partition_submission_action(status: dict, status_exists: bool) -> str:
+    """
+    Decides what a submission should do given the partition's current status.
+
+    Parameters:
+    - status [dict]: The status returned by read_run_status_file.
+    - status_exists [bool]: Whether the status file exists.
+
+    Returns:
+    - str: one of
+      - "submit": no usable result, or the last run hit a transient error
+      - "ready": a current result exists
+      - "queued": a run is in progress
+      - "failed": the last run failed with an error that would recur
+    """
+    if not status_exists:
+        return "submit"
+    state = normalise_run_state(status.get("state", "missing"))
+    if state == "missing" or status_is_expired(status):
+        return "submit"
+    if state == "ready":
+        return "ready"
+    if state == "initialising":
+        return "queued"
+    if state == "error" and status_error_code(status) in TRANSIENT_RUN_ERROR_CODES:
+        return "submit"
+    return "failed"
+
+
+def mark_stale_run(status_path: str, status: dict, message: str) -> dict:
+    """
+    Records an "initialising" run with no live worker or claim as a
+    stale_initialising error, so that it can be submitted again.
+    """
+    recovered_at = utc_timestamp()
+    stale_status = {
+        **status,
+        "state": "error",
+        "message": message,
+        "updated_at": recovered_at,
+        "finished_at": recovered_at,
+        "error": {
+            "code": "stale_initialising",
+            "message": "No live worker was found for this initialising run.",
+        },
+    }
+    write_partition_status_file(status_path, stale_status)
+    release_partition_claim(status_path, status.get("run_id", ""))
+    return stale_status
+
+
+def get_submitted_partition_paths(dataset_id: str, partition_id: str) -> dict:
+    """
+    Returns the status, config and output locations for a submitted partition.
+
+    Each partition gets its own CLI output directory because the CLI deletes
+    its output directory before writing results.
+    """
+    dataset_info = DATASETS.get(dataset_id, {})
+    artifact_file_prefix = dataset_info.get(
+        "submit_artifact_file_prefix", SUBMIT_ARTIFACT_FILE_PREFIX
+    )
+    status_dir = get_partition_status_dir(dataset_id, partition_id)
+    output_dir = os.path.join(
+        get_dataset_artifact_root(dataset_id), "partitions", partition_id
+    )
+    return {
+        "status_dir": status_dir,
+        "status_path": os.path.join(status_dir, "status.json"),
+        "config_path": os.path.join(status_dir, "partition_config.json"),
+        "output_dir": output_dir,
+        "artifact_dir": os.path.join(output_dir, "partition", artifact_file_prefix),
+        "artifact_file_prefix": artifact_file_prefix,
+        "output_name": artifact_file_prefix,
+    }
+
+
+def submitted_partition_config_rows(
+    dataset_id: str,
+    partition_set: dict[str, list[str]],
+    key_map: dict[str, int],
+    column: str,
+) -> list[dict[str, str]]:
+    """
+    Builds CLI config rows for a partition set using canonical subset labels.
+
+    The partition ID does not depend on the user's labels, so result tables
+    are written with canonical labels (0, 1, ...) and translated back with the
+    key_map. Sample IDs use the dataset's own spelling where it is known,
+    because the partition ID ignores case but the CLI does not.
+    """
+    spelling = {
+        member.lower(): member
+        for member in DATASETS.get(dataset_id, {}).get("valid_members", [])
+    }
+    rows = []
+    for label in sorted(partition_set, key=lambda key: key_map[key]):
+        members = {member.lower(): member for member in partition_set[label]}
+        for lc_member, member in sorted(members.items()):
+            rows.append(
+                {
+                    "sample_id": spelling.get(lc_member, member),
+                    column: str(key_map[label]),
+                }
+            )
+    return rows
+
+
+def start_partition_run(
+    dataset_id: str,
+    dataset_info: dict,
+    partition_id: str,
+    run_id: str,
+    paths: dict,
+    config_rows: list[dict[str, str]],
+    run_name: str,
+    label: str,
+) -> tuple[list[str], str]:
+    """
+    Writes the status and CLI config for a claimed partition and builds the
+    CLI command. On failure the run is recorded as a setup_failed error, the
+    claim is released and the exception is re-raised.
+
+    Returns:
+    - list[str]: The CLI command.
+    - str: The run start timestamp.
+    """
+    status_path = paths["status_path"]
+    started_at = utc_timestamp()
+    base_status = {
+        "schema_version": 1,
+        "run_name": run_name,
+        "dataset_id": dataset_id,
+        "partition_id": partition_id,
+        "run_id": run_id,
+        "started_at": started_at,
+        "output_name": paths["output_name"],
+        "artifact_dir": paths["artifact_dir"],
+        "artifact_file_prefix": paths["artifact_file_prefix"],
+    }
+    write_partition_status_file(
+        status_path,
+        {
+            **base_status,
+            "state": "initialising",
+            "message": f"{label} analysis has been claimed.",
+            "updated_at": started_at,
+            "error": None,
+        },
+    )
+    try:
+        os.makedirs(paths["status_dir"], exist_ok=True)
+        with open(paths["config_path"], "w") as file:
+            json.dump(config_rows, file, indent=2)
+            file.write("\n")
+        command = build_dataset_init_command(
+            dataset_id=dataset_id,
+            dataset_info=dataset_info,
+            partition_id=partition_id,
+            config_path=paths["config_path"],
+            output_dir=paths["output_dir"],
+            status_path=status_path,
+        )
+    except (FileNotFoundError, OSError, ValueError) as e:
+        failed_at = utc_timestamp()
+        write_status_if_current_run(
+            status_path,
+            run_id,
+            {
+                **base_status,
+                "state": "error",
+                "message": f"{label} analysis setup failed.",
+                "updated_at": failed_at,
+                "finished_at": failed_at,
+                "error": {"code": "setup_failed", "message": str(e)},
+            },
+        )
+        release_partition_claim(status_path, run_id)
+        raise
+    write_partition_status_file(
+        status_path,
+        {
+            **base_status,
+            "state": "initialising",
+            "message": f"{label} analysis has been queued.",
+            "updated_at": started_at,
+            "error": None,
+        },
+    )
+    return command, started_at
