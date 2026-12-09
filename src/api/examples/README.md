@@ -96,30 +96,52 @@ The response `data` holds `partition_id`, `key_map`, `status` and `submitted`
 | `ready`/`completed` | `200` | `false` |
 | `error` with any other code (e.g. `cli_failed`), or an unreadable status file | `409`, previous error in `data.error` | `false` |
 
+A new run can also be refused with `503` (`error: "submission_queue_full"`) when
+the API process already holds `KINFIN_MAX_PENDING_RUNS` (default `20`) queued or
+running submissions. Retry later.
+
 The partition set is always validated: labels follow the rules below, and
-members are checked against `valid_members` when the dataset defines them. An
-`initialising` run that has had no update for `KINFIN_INIT_STALE_SECONDS` is
-recorded as a `stale_initialising` error and resubmitted.
+members are checked against `valid_members` when the dataset defines them.
+Because the CLI creates a directory per sample ID, sample IDs are also rejected
+if they are `.` or `..`, contain `/`, `\` or control characters, or have
+leading or trailing whitespace, even without `valid_members`.
 
 A partition is never submitted twice at the same time. A request must first
 create `status.json.lock` in the partition directory (an exclusive file
 create), and checks the status again once it holds the lock. The lock is
-released when the run finishes.
+released when the run finishes. While a run is queued or running it refreshes
+its status `updated_at` and the lock's `heartbeat_at` every
+`KINFIN_HEARTBEAT_SECONDS` (default `30`). A run or lock with no heartbeat for
+`KINFIN_INIT_STALE_SECONDS` (default `300`, at least three heartbeats) is
+treated as abandoned. The request holding the lock then records it as a
+`stale_initialising` error and resubmits it. This also applies to
+`/kinfin/datasets/{dataset_id}/init` runs.
 
 Because the `partition_id` does not depend on the subset labels, the CLI config
 uses the canonical labels (`0`, `1`, ...) in a column named `partition`, so the
 result tables have canonical tags and are read with the integer `key_map`.
-Sample IDs are written with the dataset's spelling from `valid_members`. Each
-run writes to `<artifact_root>/partitions/<partition_id>/` (the CLI clears its
-output directory), with tables in `partition/partition/` under that directory.
-Set `submit_artifact_file_prefix` on a dataset to change the column name and
-file prefix.
+Sample IDs are written with the dataset's spelling from `valid_members`. Set
+`submit_artifact_file_prefix` on a dataset to change the column name and file
+prefix.
+
+Each run writes to its own directory, because the CLI clears its output
+directory before writing. By default this is `output/` next to the partition's
+`status.json`, with tables in `output/partition/partition/`. Set
+`submit_output_root` on a dataset (absolute, or relative to `RESULTS_BASE_DIR`)
+to use `<submit_output_root>/<partition_id>/` instead. A submission is refused
+with `400` if its output directory would overlap the `/init` output directory
+(`init_output_dir`, or the artifact root), which `/init` clears on each run, or
+would contain the partition's status directory.
 
 The command is built in the same way as for `/kinfin/datasets/{dataset_id}/init`,
-including `KINFIN_INIT_COMMAND`. Runs execute one at a time per API process by
-default (`KINFIN_MAX_CONCURRENT_RUNS`), because concurrent `src_new` runs from
-the same working directory share `.kinfin.pickle`. Submissions are rate limited
-by `KINFIN_LIMIT_SUBMIT` (default `10/minute`).
+including `KINFIN_INIT_COMMAND`. At most `KINFIN_MAX_CONCURRENT_RUNS` (default
+`1`) CLI runs execute at once across all API processes on a host that share a
+working directory, because concurrent `src_new` runs from the same directory
+share `.kinfin.pickle`. Only raise it once the CLI no longer does this. Slots
+are `flock()`ed files in `KINFIN_RUN_SLOT_DIR` (by default a directory in the
+system temp directory keyed on the working directory), so a slot is freed if
+its process dies. Invalid integer settings fall back to their defaults.
+Submissions are rate limited by `KINFIN_LIMIT_SUBMIT` (default `10/minute`).
 
 ## Translating subset labels with a `key_map`
 

@@ -37,14 +37,15 @@ from api.utils import (
     extract_attributes_and_taxon_sets,
     flatten_dict,
     get_common_artifact_path,
-    get_dataset_artifact_root,
     get_partition_artifact_path,
     get_partition_status_dir,
     get_partition_status_path,
     get_dataset_info,
+    get_init_output_dir,
     get_submitted_partition_paths,
     initialising_status_is_active,
     mark_stale_run,
+    max_pending_runs,
     normalise_field_list,
     normalise_run_state,
     parse_key_map_query,
@@ -67,6 +68,7 @@ from api.utils import (
     validate_partition_dict,
     validate_partition_labels,
     validate_partition_set_shape,
+    validate_submitted_member_ids,
     write_partition_status_file,
     write_status_if_current_run,
 )
@@ -1702,6 +1704,10 @@ async def submit_partition_set(payload: PartitionSubmitRequest, request: Request
             is_valid, error_message = validate_partition_set_shape(partition_set)
         if not is_valid:
             return respond(400, "Invalid partition set", error=error_message)
+        try:
+            validate_submitted_member_ids(partition_set)
+        except ValueError as e:
+            return respond(400, "Invalid partition set", error=str(e))
 
         partition_id, key_map = partition_selection_to_id(partition_set)
         try:
@@ -1717,14 +1723,18 @@ async def submit_partition_set(payload: PartitionSubmitRequest, request: Request
             status_path
         ):
             return existing_run_response("queued", status)
-        if normalise_run_state(status.get("state", "missing")) == "initialising":
-            status = mark_stale_run(
-                status_path, status, "Partition analysis was abandoned."
-            )
-
+        # "queued" here is an initialising run with no live worker or claim.
+        # It is recorded as abandoned below, once this request holds the claim.
         action = partition_submission_action(status, os.path.exists(status_path))
-        if action != "submit":
+        if action not in ("submit", "queued"):
             return existing_run_response(action, status)
+
+        if len(BACKGROUND_TASKS) >= max_pending_runs():
+            return respond(
+                503,
+                "Too many partition analyses are pending. Try again later.",
+                error="submission_queue_full",
+            )
 
         run_id = acquire_partition_claim(status_path)
         if not run_id:
@@ -1733,9 +1743,16 @@ async def submit_partition_set(payload: PartitionSubmitRequest, request: Request
             )
 
         try:
-            # Another request may have run to completion between reading the
-            # status and taking the claim, so check again while holding it.
+            # Another request may have changed the status between the read
+            # above and taking the claim, so check again while holding it.
             status = read_run_status_file(dataset_id, partition_id)
+            if normalise_run_state(status.get("state", "missing")) == "initialising":
+                if initialising_status_is_active(status):
+                    release_partition_claim(status_path, run_id)
+                    return existing_run_response("queued", status)
+                status = mark_stale_run(
+                    status_path, status, "Partition analysis was abandoned."
+                )
             action = partition_submission_action(status, os.path.exists(status_path))
             if action != "submit":
                 release_partition_claim(status_path, run_id)
@@ -1917,13 +1934,7 @@ async def initialize_dataset_default_partition(
             status_dir = get_partition_status_dir(dataset_id, partition_id)
             status_path = get_partition_status_path(dataset_id, partition_id)
             config_path = os.path.join(status_dir, "default_partition_config.json")
-            cli_output_dir = dataset_info.get("init_output_dir")
-            if cli_output_dir:
-                cli_output_dir = resolve_dataset_path(
-                    dataset_info, "init_output_dir"
-                )
-            else:
-                cli_output_dir = get_dataset_artifact_root(dataset_id)
+            cli_output_dir = get_init_output_dir(dataset_id)
             artifact_file_prefix = dataset_info.get(
                 "default_artifact_file_prefix", "default_partition"
             )

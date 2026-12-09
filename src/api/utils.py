@@ -1,10 +1,14 @@
 import asyncio
+import contextlib
+import fcntl
 import glob
 import json
+import logging
 import os
 import re
 import shlex
 import sys
+import tempfile
 import time
 import uuid
 from collections import defaultdict
@@ -16,6 +20,8 @@ import pandas as pd
 import yaml
 
 from core.utils import check_file
+
+LOGGER = logging.getLogger("uvicorn.error")
 
 MAX_KEY_MAP_ENTRIES = 128
 MAX_KEY_MAP_LABEL_LENGTH = 128
@@ -1223,12 +1229,13 @@ def read_run_status_file(dataset_id: str, partition_name: str | None = None) -> 
     if os.path.exists(status_path):
         try:
             return read_status(status_path)
-        except json.JSONDecodeError as e:
+        except (OSError, ValueError) as e:
+            # ValueError covers invalid JSON and undecodable bytes.
             return {
                 "schema_version": 1,
                 "run_name": partition_name or "default",
                 "state": "error",
-                "message": "Run status file is not valid JSON.",
+                "message": "Run status file could not be read.",
                 "error": {
                     "code": "invalid_status_file",
                     "message": str(e),
@@ -1524,12 +1531,35 @@ def parse_utc_timestamp(value: str | None) -> datetime | None:
         return None
 
 
+def env_int(name: str, default: int, minimum: int = 0) -> int:
+    """Reads an integer setting, falling back to the default if it is invalid."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        LOGGER.warning(f"Ignoring invalid {name}={raw!r}; using {default}.")
+        return default
+    return max(minimum, value)
+
+
 def init_timeout_seconds() -> int:
-    return int(os.getenv("KINFIN_INIT_TIMEOUT_SECONDS", "86400"))
+    return env_int("KINFIN_INIT_TIMEOUT_SECONDS", 86400, minimum=1)
+
+
+def heartbeat_seconds() -> int:
+    return env_int("KINFIN_HEARTBEAT_SECONDS", 30, minimum=1)
 
 
 def init_stale_seconds() -> int:
-    return int(os.getenv("KINFIN_INIT_STALE_SECONDS", str(init_timeout_seconds() + 300)))
+    """
+    Seconds without a heartbeat after which an initialising run or its claim
+    is treated as abandoned. Live runs, including runs waiting for a CLI slot,
+    refresh both every KINFIN_HEARTBEAT_SECONDS.
+    """
+    minimum = 3 * heartbeat_seconds()
+    return env_int("KINFIN_INIT_STALE_SECONDS", max(300, minimum), minimum=minimum)
 
 
 def status_age_seconds(status: dict) -> float | None:
@@ -1572,6 +1602,14 @@ def read_partition_lock(lock_path: str) -> dict:
         return {}
 
 
+def write_partition_lock(lock_path: str, lock: dict):
+    tmp_path = f"{lock_path}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+    with open(tmp_path, "w") as file:
+        json.dump(lock, file)
+        file.write("\n")
+    os.replace(tmp_path, lock_path)
+
+
 def acquire_partition_claim(status_path: str) -> str | None:
     os.makedirs(os.path.dirname(status_path), exist_ok=True)
     run_id = uuid.uuid4().hex
@@ -1580,11 +1618,13 @@ def acquire_partition_claim(status_path: str) -> str | None:
         fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
         return None
+    now = utc_timestamp()
     with os.fdopen(fd, "w") as file:
         json.dump(
             {
                 "run_id": run_id,
-                "created_at": utc_timestamp(),
+                "created_at": now,
+                "heartbeat_at": now,
                 "owner_pid": os.getpid(),
             },
             file,
@@ -1603,14 +1643,45 @@ def release_partition_claim(status_path: str, run_id: str):
             pass
 
 
+def refresh_partition_claim(status_path: str, run_id: str) -> bool:
+    """Updates the claim's heartbeat if run_id still holds it."""
+    lock_path = partition_lock_path(status_path)
+    lock = read_partition_lock(lock_path)
+    if lock.get("run_id") != run_id:
+        return False
+    write_partition_lock(lock_path, {**lock, "heartbeat_at": utc_timestamp()})
+    return True
+
+
+def remove_stale_partition_lock(lock_path: str, observed: dict):
+    """
+    Removes a lock judged stale from its observed contents. The lock is moved
+    aside first and put back if it changed after it was read (a heartbeat or a
+    new claim), so a live claim is not deleted.
+    """
+    moved_path = f"{lock_path}.{uuid.uuid4().hex}.stale"
+    try:
+        os.rename(lock_path, moved_path)
+    except FileNotFoundError:
+        return
+    try:
+        if read_partition_lock(moved_path) != observed:
+            try:
+                os.link(moved_path, lock_path)
+            except FileExistsError:
+                pass
+    finally:
+        os.unlink(moved_path)
+
+
 def partition_claim_is_active(status_path: str) -> bool:
     lock_path = partition_lock_path(status_path)
     if not os.path.exists(lock_path):
         return False
     lock = read_partition_lock(lock_path)
-    created_at = parse_utc_timestamp(lock.get("created_at"))
-    if created_at:
-        age = (datetime.utcnow() - created_at).total_seconds()
+    heartbeat_at = parse_utc_timestamp(lock.get("heartbeat_at") or lock.get("created_at"))
+    if heartbeat_at:
+        age = (datetime.utcnow() - heartbeat_at).total_seconds()
     else:
         # The lock may have just been created and not yet written, so fall
         # back to the file's age rather than treating it as stale.
@@ -1620,11 +1691,8 @@ def partition_claim_is_active(status_path: str) -> bool:
             return False
     if age <= init_stale_seconds():
         return True
-    try:
-        os.unlink(lock_path)
-    except FileNotFoundError:
-        pass
-    return False
+    remove_stale_partition_lock(lock_path, lock)
+    return os.path.exists(lock_path)
 
 
 def initialising_status_is_active(status: dict) -> bool:
@@ -1642,7 +1710,7 @@ def write_status_if_current_run(status_path: str, run_id: str, status: dict) -> 
         try:
             with open(status_path, "r") as file:
                 current_status = json.load(file)
-        except json.JSONDecodeError:
+        except (OSError, ValueError):
             current_status = {}
     if current_status.get("run_id") != run_id:
         return False
@@ -1814,20 +1882,79 @@ async def run_dataset_init_command(
     run_name: str = "default",
     label: str = "Default partition",
 ):
-    async with cli_run_semaphore():
-        await _run_partition_command(
-            command=command,
-            status_path=status_path,
-            dataset_id=dataset_id,
-            partition_id=partition_id,
-            run_id=run_id,
-            output_name=output_name,
-            artifact_dir=artifact_dir,
-            artifact_file_prefix=artifact_file_prefix,
-            started_at=started_at,
-            run_name=run_name,
-            label=label,
+    heartbeat = asyncio.create_task(run_heartbeat(status_path, run_id))
+    try:
+        async with cli_run_slot():
+            await _run_partition_command(
+                command=command,
+                status_path=status_path,
+                dataset_id=dataset_id,
+                partition_id=partition_id,
+                run_id=run_id,
+                output_name=output_name,
+                artifact_dir=artifact_dir,
+                artifact_file_prefix=artifact_file_prefix,
+                started_at=started_at,
+                run_name=run_name,
+                label=label,
+            )
+    except Exception as e:
+        # _run_partition_command records its own failures; this covers errors
+        # before it starts, e.g. while waiting for a CLI slot.
+        failed_at = utc_timestamp()
+        write_status_if_current_run(
+            status_path,
+            run_id,
+            {
+                "schema_version": 1,
+                "run_name": run_name,
+                "dataset_id": dataset_id,
+                "partition_id": partition_id,
+                "run_id": run_id,
+                "state": "error",
+                "message": f"{label} analysis failed to start.",
+                "started_at": started_at,
+                "updated_at": failed_at,
+                "finished_at": failed_at,
+                "error": {"code": "start_failed", "message": str(e)},
+                "output_name": output_name,
+                "artifact_dir": artifact_dir,
+                "artifact_file_prefix": artifact_file_prefix,
+            },
         )
+        release_partition_claim(status_path, run_id)
+    finally:
+        heartbeat.cancel()
+
+
+def touch_run(status_path: str, run_id: str):
+    """Refreshes the claim and status of a run that is still initialising."""
+    if not refresh_partition_claim(status_path, run_id):
+        return
+    try:
+        with open(status_path, "r") as file:
+            status = json.load(file)
+    except (OSError, ValueError):
+        return
+    if status.get("run_id") != run_id:
+        return
+    if normalise_run_state(status.get("state", "missing")) != "initialising":
+        return
+    write_partition_status_file(status_path, {**status, "updated_at": utc_timestamp()})
+
+
+async def run_heartbeat(status_path: str, run_id: str):
+    """
+    Keeps a queued or running run from being treated as stale. Each beat runs
+    without awaiting, so it cannot interleave with the runner's own status
+    writes in this event loop.
+    """
+    while True:
+        await asyncio.sleep(heartbeat_seconds())
+        try:
+            touch_run(status_path, run_id)
+        except OSError as e:
+            LOGGER.warning(f"Could not refresh run {run_id}: {e}")
 
 
 async def _run_partition_command(
@@ -1979,26 +2106,59 @@ async def _run_partition_command(
         release_partition_claim(status_path, run_id)
 
 
-_CLI_RUN_SEMAPHORE: asyncio.Semaphore | None = None
-
-
 def max_concurrent_runs() -> int:
-    return max(1, int(os.getenv("KINFIN_MAX_CONCURRENT_RUNS", "1")))
+    return env_int("KINFIN_MAX_CONCURRENT_RUNS", 1, minimum=1)
 
 
-def cli_run_semaphore() -> asyncio.Semaphore:
+def max_pending_runs() -> int:
+    """Most submitted runs an API process will hold queued or running."""
+    return env_int("KINFIN_MAX_PENDING_RUNS", 20, minimum=1)
+
+
+def run_slot_dir() -> str:
     """
-    Limits how many CLI analyses this API process runs at once.
+    Directory holding the CLI run slot locks. By default it is keyed on the
+    working directory, which is what concurrent src_new runs conflict over.
+    """
+    if configured := os.getenv("KINFIN_RUN_SLOT_DIR"):
+        return configured
+    cwd_key = sha256(os.getcwd().encode()).hexdigest()[:16]
+    return os.path.join(tempfile.gettempdir(), f"kinfin-run-slots-{cwd_key}")
+
+
+@contextlib.asynccontextmanager
+async def cli_run_slot():
+    """
+    Waits for one of KINFIN_MAX_CONCURRENT_RUNS CLI run slots, shared by all
+    API processes on this host with the same working directory.
 
     The src_new CLI keeps its working-directory map in `.kinfin.pickle` in the
     current directory and deletes it on exit, so concurrent runs from the same
-    directory break each other. Runs therefore default to one at a time; later
-    runs wait here with their status left as "initialising".
+    directory break each other. Runs therefore default to one at a time.
+    Slots are flock()ed files, so a slot is freed if its process dies.
     """
-    global _CLI_RUN_SEMAPHORE
-    if _CLI_RUN_SEMAPHORE is None:
-        _CLI_RUN_SEMAPHORE = asyncio.Semaphore(max_concurrent_runs())
-    return _CLI_RUN_SEMAPHORE
+    directory = run_slot_dir()
+    os.makedirs(directory, exist_ok=True)
+    poll_seconds = env_int("KINFIN_RUN_SLOT_POLL_SECONDS", 1, minimum=0) or 0.05
+    while True:
+        for slot in range(max_concurrent_runs()):
+            fd = os.open(
+                os.path.join(directory, f"slot-{slot}.lock"),
+                os.O_CREAT | os.O_RDWR,
+                0o600,
+            )
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                continue
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+            return
+        await asyncio.sleep(poll_seconds)
 
 
 # --- Partition submission helpers (/kinfin/partitions/submit) ---
@@ -2062,6 +2222,9 @@ def mark_stale_run(status_path: str, status: dict, message: str) -> dict:
     """
     Records an "initialising" run with no live worker or claim as a
     stale_initialising error, so that it can be submitted again.
+
+    Only call this while holding the partition's claim, so that it cannot
+    overwrite the status of a run started by another request.
     """
     recovered_at = utc_timestamp()
     stale_status = {
@@ -2076,8 +2239,52 @@ def mark_stale_run(status_path: str, status: dict, message: str) -> dict:
         },
     }
     write_partition_status_file(status_path, stale_status)
-    release_partition_claim(status_path, status.get("run_id", ""))
     return stale_status
+
+
+def validate_submitted_member_ids(partition_set: dict[str, list[str]]) -> None:
+    """
+    Rejects sample IDs that are unsafe to use in file paths. The CLI creates a
+    directory per sample ID, so IDs are checked even when the dataset has no
+    valid_members list to check them against.
+
+    Raises:
+    - ValueError: If a sample ID is unsafe.
+    """
+    for members in partition_set.values():
+        for member in members:
+            if not isinstance(member, str):
+                continue
+            if (
+                member in {".", ".."}
+                or any(char in member for char in ("/", "\\", "\0"))
+                or any(ord(char) < 32 or ord(char) == 127 for char in member)
+                or member != member.strip()
+            ):
+                raise ValueError(
+                    f"Sample ID {member!r} is not allowed: sample IDs must not "
+                    "be '.' or '..', contain '/', '\\' or control characters, "
+                    "or have leading or trailing whitespace."
+                )
+
+
+def get_init_output_dir(dataset_id: str) -> str:
+    """Returns the CLI output directory used by /kinfin/datasets/{id}/init."""
+    dataset_info = DATASETS.get(dataset_id, {})
+    if dataset_info.get("init_output_dir"):
+        return resolve_dataset_path(dataset_info, "init_output_dir")
+    return get_dataset_artifact_root(dataset_id)
+
+
+def path_contains(parent: str, child: str) -> bool:
+    """Whether child is parent or a path inside it."""
+    parent = os.path.realpath(parent)
+    return os.path.commonpath([parent, os.path.realpath(child)]) == parent
+
+
+def paths_overlap(first: str, second: str) -> bool:
+    """Whether one path is the same as, or inside, the other."""
+    return path_contains(first, second) or path_contains(second, first)
 
 
 def get_submitted_partition_paths(dataset_id: str, partition_id: str) -> dict:
@@ -2085,16 +2292,42 @@ def get_submitted_partition_paths(dataset_id: str, partition_id: str) -> dict:
     Returns the status, config and output locations for a submitted partition.
 
     Each partition gets its own CLI output directory because the CLI deletes
-    its output directory before writing results.
+    its output directory before writing results. By default it is an `output`
+    directory next to the partition's status file; set `submit_output_root`
+    on a dataset to use `<submit_output_root>/<partition_id>` instead.
+
+    Raises:
+    - ValueError: If the output directory overlaps the partition's status
+      directory or the /init output directory, which the CLI would delete.
     """
     dataset_info = DATASETS.get(dataset_id, {})
     artifact_file_prefix = dataset_info.get(
         "submit_artifact_file_prefix", SUBMIT_ARTIFACT_FILE_PREFIX
     )
     status_dir = get_partition_status_dir(dataset_id, partition_id)
-    output_dir = os.path.join(
-        get_dataset_artifact_root(dataset_id), "partitions", partition_id
-    )
+    if output_root := dataset_info.get("submit_output_root"):
+        output_root = os.path.expanduser(output_root)
+        if not os.path.isabs(output_root):
+            output_root = os.path.join(get_dataset_root(), output_root)
+        output_dir = os.path.join(output_root, partition_id)
+    else:
+        output_dir = os.path.join(status_dir, "output")
+
+    if path_contains(output_dir, status_dir):
+        raise ValueError(
+            f"Partition output directory '{output_dir}' contains its status "
+            f"directory '{status_dir}'."
+        )
+    try:
+        init_output_dir = get_init_output_dir(dataset_id)
+    except ValueError:
+        init_output_dir = None  # no /init output to protect
+    if init_output_dir and paths_overlap(output_dir, init_output_dir):
+        raise ValueError(
+            f"Partition output directory '{output_dir}' overlaps the dataset "
+            f"init output directory '{init_output_dir}', which the CLI clears "
+            "on each run. Set submit_output_root to a separate directory."
+        )
     return {
         "status_dir": status_dir,
         "status_path": os.path.join(status_dir, "status.json"),
