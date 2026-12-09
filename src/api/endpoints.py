@@ -9,12 +9,12 @@ import os
 import re
 from datetime import datetime, timedelta
 from functools import wraps
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.security import APIKeyHeader
-from pydantic import BaseModel
+from pydantic import AliasChoices, BaseModel, Field, field_validator
 
 from api.fileparsers import (
     parse_attribute_summary_file,
@@ -24,17 +24,47 @@ from api.fileparsers import (
     parse_pairwise_file,
     parse_taxon_counts_file,
     parse_valid_proteome_ids_file,
+    read_table_payload,
 )
 from api.sessions import query_manager
 from api.utils import (
-    CLUSTERING_DATASETS,
+    DATASETS,
+    REMAINDER_LABEL,
+    acquire_partition_claim,
+    build_dataset_init_command,
+    default_partition_config_rows,
+    derive_default_partition_id,
+    derive_run_status,
     extract_attributes_and_taxon_sets,
     flatten_dict,
+    get_common_artifact_path,
+    get_dataset_artifact_root,
+    get_partition_artifact_path,
+    get_partition_status_dir,
+    get_partition_status_path,
+    initialising_status_is_active,
+    normalise_field_list,
+    normalise_run_state,
+    parse_key_map_query,
+    partition_claim_is_active,
+    partition_selection_to_id,
     read_json_file,
+    read_run_status_file,
     read_status,
+    release_partition_claim,
+    resolve_dataset_path,
     run_cli_command,
+    run_dataset_init_command,
     sort_and_paginate_result,
     write_status,
+    translate_keymap_fields,
+    utc_timestamp,
+    validate_key_map,
+    validate_partition_dict,
+    validate_partition_labels,
+    validate_partition_set_shape,
+    write_partition_status_file,
+    write_status_if_current_run,
 )
 from core.utils import check_file
 
@@ -90,7 +120,7 @@ def _expand_concat_codes(codes: List[str]) -> List[str]:
 
 class InputSchema(BaseModel):
     config: List[Dict[str, str]]
-    clusterId: str
+    dataset_id: str = Field(validation_alias=AliasChoices("dataset_id", "clusterId"))
     isAdvanced: bool
     name: Optional[str] = None
 
@@ -133,7 +163,7 @@ def check_kinfin_session(func):
             if not os.path.exists(status_file):
                 return JSONResponse(
                     content=ResponseSchema(
-                        status="success",
+                        status="error",
                         message="Kinfin analysis not initialized",
                         error="session_not_initialized",
                         query=str(request.url),
@@ -144,10 +174,10 @@ def check_kinfin_session(func):
             run_status = read_status(status_file)
             status = run_status.get("status")
 
-            if status in ["running", "pending"]:
+            if status in ["initialising", "running"]:
                 return JSONResponse(
                     content=ResponseSchema(
-                        status="success",
+                        status="error",
                         message="Kinfin analysis is still running. Please wait for analysis to complete",
                         data={"is_complete": False},
                         query=str(request.url),
@@ -160,7 +190,7 @@ def check_kinfin_session(func):
                         status="error",
                         message="Some error occurred during Kinfin analysis.",
                         error=run_status,
-                        data={"session_terminated_due_to_error"},
+                        data={"session_terminated_due_to_error": True},
                         query=str(request.url),
                     ).model_dump(),
                     status_code=400,
@@ -251,14 +281,15 @@ async def initialize(input_data: InputSchema, request: Request):
                 ).model_dump(),
                 status_code=400,
             )
-        cluster_info = CLUSTERING_DATASETS.get(input_data.clusterId)
+        dataset_id = input_data.dataset_id
+        cluster_info = DATASETS.get(dataset_id)
 
         if not cluster_info:
             return JSONResponse(
                 content=ResponseSchema(
                     status="error",
-                    message=f"Invalid clusterId: {input_data.clusterId}",
-                    error="Clustering not found",
+                    message=f"Invalid dataset_id: {dataset_id}",
+                    error="Dataset not found",
                     query=str(request.url),
                 ).model_dump(),
                 status_code=404,
@@ -283,7 +314,7 @@ async def initialize(input_data: InputSchema, request: Request):
             return JSONResponse(
                 content=ResponseSchema(
                     status="error",
-                    message="Missing clustering dataset file(s)",
+                    message="Missing dataset file(s)",
                     error=str(e),
                     query=str(request.url),
                 ).model_dump(),
@@ -320,8 +351,8 @@ async def initialize(input_data: InputSchema, request: Request):
                 json.dump(meta, mf)
         command = [
             "python",
-            "src/main.py",
-            "analyse",
+            "src_new/src/main.py",
+            "analysis",
             "-g",
             cluster_f,
             "-c",
@@ -330,17 +361,17 @@ async def initialize(input_data: InputSchema, request: Request):
             sequence_ids_f,
             "-m",
             taxon_idx_mapping_file,
-            "-o",
+            "-d",
             result_dir,
-            "--plot_format",
+            "-l",
             "png",
         ]
         if (input_data.isAdvanced) :
             command.extend([
-                "-p", species_id,
-                "-a", fasta_dir,
+                "-S", species_id,
+                "-f", fasta_dir,
                 "-t", tree,
-                "-f", annotations,
+                "-a", annotations,
             ])
 
         status_file = os.path.join(result_dir, f"{session_id}.status")
@@ -869,18 +900,31 @@ async def get_available_attributes_and_taxon_sets(
 @limiter.limit(LIMIT_STANDARD)
 async def get_valid_taxons_api(
     request: Request,
-    clusterId: str,
+    dataset_id: str | None = Query(None),
+    clusterId: str | None = Query(None, include_in_schema=False),
     page: int = Query(1, ge=1),
     size: int = Query(10, ge=1, le=100),
 ):
     try:
-        cluster_info = CLUSTERING_DATASETS.get(clusterId)
+        dataset_id = dataset_id or clusterId
+        if not dataset_id:
+            return JSONResponse(
+                content=ResponseSchema(
+                    status="error",
+                    message="Missing dataset_id query parameter",
+                    error="Field required",
+                    query=str(request.url),
+                ).model_dump(),
+                status_code=422,
+            )
+
+        cluster_info = DATASETS.get(dataset_id)
         if not cluster_info:
             return JSONResponse(
                 content=ResponseSchema(
                     status="error",
-                    message=f"Invalid clusterId: {clusterId}",
-                    error="Clustering not found",
+                    message=f"Invalid dataset_id: {dataset_id}",
+                    error="Dataset not found",
                     query=str(request.url),
                 ).model_dump(),
                 status_code=404,
@@ -895,7 +939,7 @@ async def get_valid_taxons_api(
             return JSONResponse(
                 content=ResponseSchema(
                     status="error",
-                    message="Missing clustering dataset file(s)",
+                    message="Missing dataset file(s)",
                     error=str(e),
                     query=str(request.url),
                 ).model_dump(),
@@ -958,9 +1002,9 @@ async def get_valid_taxons_api(
     return JSONResponse(response.model_dump(), status_code=200)
 
 
-@router.get("/kinfin/clustering-sets", response_model=ResponseSchema)
+@router.get("/kinfin/datasets", response_model=ResponseSchema)
 @limiter.limit(LIMIT_STANDARD)
-async def get_clustering_sets_api(
+async def get_datasets_api(
     request: Request,
     page: int = Query(1, ge=1),
     size: int = Query(10, ge=1, le=100),
@@ -971,33 +1015,33 @@ async def get_clustering_sets_api(
             current_dir = os.path.dirname(os.path.abspath(__file__))
             clustering_file_path = os.path.join(current_dir, "clustering.json")
 
-        clustering_data = await asyncio.to_thread(
+        dataset_data = await asyncio.to_thread(
             parse_clustering_file, clustering_file_path
         )
     except FileNotFoundError as e:
-        LOGGER.error("Clustering file not found", exc_info=True)
+        LOGGER.error("Dataset file not found", exc_info=True)
         return JSONResponse(
             content=ResponseSchema(
                 status="error",
-                message="Clustering file not found",
+                message="Dataset file not found",
                 query=str(request.url),
                 error=str(e),
             ).model_dump(),
             status_code=404,
         )
     except ValueError as e:
-        LOGGER.error("Error parsing clustering file", exc_info=True)
+        LOGGER.error("Error parsing dataset file", exc_info=True)
         return JSONResponse(
             content=ResponseSchema(
                 status="error",
-                message="Error parsing clustering file",
+                message="Error parsing dataset file",
                 query=str(request.url),
                 error=str(e),
             ).model_dump(),
             status_code=422,
         )
     except Exception as e:
-        LOGGER.error("Error fetching clustering sets", exc_info=True)
+        LOGGER.error("Error fetching datasets", exc_info=True)
         return JSONResponse(
             content=ResponseSchema(
                 status="error",
@@ -1008,15 +1052,23 @@ async def get_clustering_sets_api(
             status_code=500,
         )
 
-    total_items = len(clustering_data)
+    total_items = len(dataset_data)
     total_pages = (total_items + size - 1) // size
     start = (page - 1) * size
     end = start + size
-    paginated_data = clustering_data[start:end]
+    paginated_data = dataset_data[start:end]
+
+    # TODO: validate current page datasets and cache for future fetches
+    for dataset in paginated_data:
+        if dataset_id := dataset.get("id"):
+            default_status = derive_run_status(dataset_id)
+            dataset["status"] = default_status["state"]
+        else:
+            dataset["status"] = "unknown"
 
     response = ResponseSchema(
         status="success",
-        message="Clustering sets fetched successfully",
+        message="Datasets fetched successfully",
         data=paginated_data,
         query=str(request.url),
         current_page=page,
@@ -1594,3 +1646,795 @@ async def get_plot(
             ).model_dump(),
             status_code=500,
         )
+
+
+class PartitionResolveRequest(BaseModel):
+    dataset_id: str = Field(..., description="Dataset id")
+    partition_set: Dict[str, List[str]] = Field(
+        ..., description="Dictionary mapping partition names to lists of cluster IDs"
+    )
+    validate_partition_set: Optional[bool] = Field(
+        True,
+        validation_alias=AliasChoices("validate_partition_set", "validate"),
+        serialization_alias="validate_partition_set",
+        description="Whether to validate the partition set before resolving",
+    )
+
+
+class PartitionStatusPayload(BaseModel):
+    dataset_id: str
+    partition_id: str
+    status: Literal["missing", "initialising", "ready", "error", "expired"]
+    message: str
+    updated_at: Optional[str] = None
+    expires_at: Optional[str] = None
+    details: Dict[str, Any] = {}
+
+
+@router.post("/kinfin/partitions/resolve", response_model=ResponseSchema)
+async def resolve_partition_set(payload: PartitionResolveRequest, request: Request):
+    try:
+        dataset_id = payload.dataset_id
+        partition_set = payload.partition_set
+        validate = payload.validate_partition_set
+
+        # Labels are always checked (even with validation disabled) because the
+        # resulting key_map is used to translate table headers and values.
+        try:
+            validate_partition_labels(partition_set.keys())
+        except ValueError as e:
+            return JSONResponse(
+                content=ResponseSchema(
+                    status="error",
+                    message="Invalid partition set",
+                    error=str(e),
+                    query=str(request.url),
+                ).model_dump(),
+                status_code=400,
+            )
+
+        if validate:
+            is_valid, error_message = validate_partition_dict(dataset_id, partition_set)
+            if not is_valid:
+                return JSONResponse(
+                    content=ResponseSchema(
+                        status="error",
+                        message="Invalid partition set",
+                        error=error_message,
+                        query=str(request.url),
+                    ).model_dump(),
+                    status_code=400,
+                )
+
+        partition_id, key_map = partition_selection_to_id(partition_set)
+        status = read_run_status_file(dataset_id, partition_id)
+
+        return JSONResponse(
+            content=ResponseSchema(
+                status="success",
+                message="Partition set resolved successfully.",
+                data={
+                    "dataset_id": dataset_id,
+                    "partition_id": partition_id,
+                    "key_map": key_map,
+                    "status": status.get("state", "missing"),
+                    "message": status.get("message", ""),
+                    "updated_at": status.get("updated_at"),
+                    "expires_at": status.get("expires_at"),
+                },
+                query=str(request.url),
+            ).model_dump(),
+            status_code=200,
+        )
+    except Exception as e:
+        return JSONResponse(
+            content=ResponseSchema(
+                status="error",
+                message="Internal Server Error",
+                error=str(e),
+                query=str(request.url),
+            ).model_dump(),
+            status_code=500,
+        )
+
+
+@router.get(
+    "/kinfin/datasets/{dataset_id}/partitions/{partition_id}/status",
+    response_model=ResponseSchema,
+)
+async def get_partition_status_by_id(
+    request: Request,
+    dataset_id: str,
+    partition_id: str,
+):
+    try:
+        status = read_run_status_file(dataset_id, partition_id)
+
+        if status.get("state", "missing") == "missing" and not status.get("run_exists", False):
+            return JSONResponse(
+                content=ResponseSchema(
+                    status="error",
+                    message="Partition not found for this dataset.",
+                    error="partition_not_found",
+                    query=str(request.url),
+                ).model_dump(),
+                status_code=404,
+            )
+
+        return JSONResponse(
+            content=ResponseSchema(
+                status="success",
+                message="Partition status retrieved successfully.",
+                data={
+                    "dataset_id": dataset_id,
+                    "partition_id": partition_id,
+                    "status": status.get("state", "missing"),
+                    "message": status.get("message", ""),
+                    "updated_at": status.get("updated_at"),
+                    "expires_at": status.get("expires_at"),
+                    "details": status.get("details", {}),
+                },
+                query=str(request.url),
+            ).model_dump(),
+            status_code=200,
+        )
+    except Exception as e:
+        return JSONResponse(
+            content=ResponseSchema(
+                status="error",
+                message="Internal Server Error",
+                error=str(e),
+                query=str(request.url),
+            ).model_dump(),
+            status_code=500,
+        )
+
+
+class PartitionStatusBatchRequest(BaseModel):
+    dataset_id: str
+    partition_ids: List[str]
+
+
+@router.post("/kinfin/datasets/{dataset_id}/init", response_model=ResponseSchema)
+@limiter.limit(LIMIT_INIT)
+async def initialize_dataset_default_partition(
+    request: Request,
+    dataset_id: str,
+    force: bool = Query(False),
+):
+    try:
+        dataset_info = DATASETS.get(dataset_id)
+        if not dataset_info:
+            return JSONResponse(
+                content=ResponseSchema(
+                    status="error",
+                    message=f"Invalid dataset_id: {dataset_id}",
+                    error="Dataset not found",
+                    query=str(request.url),
+                ).model_dump(),
+                status_code=404,
+            )
+
+        partition_set = dataset_info.get("default_partition_set")
+        if not partition_set:
+            return JSONResponse(
+                content=ResponseSchema(
+                    status="error",
+                    message="Dataset has no default partition set.",
+                    error="default_partition_set_not_configured",
+                    query=str(request.url),
+                ).model_dump(),
+                status_code=400,
+            )
+
+        if dataset_info.get("valid_members"):
+            is_valid, error_message = validate_partition_dict(
+                dataset_id, partition_set
+            )
+        else:
+            is_valid, error_message = validate_partition_set_shape(partition_set)
+        if not is_valid:
+            return JSONResponse(
+                content=ResponseSchema(
+                    status="error",
+                    message="Invalid default partition set.",
+                    error=error_message,
+                    query=str(request.url),
+                ).model_dump(),
+                status_code=400,
+            )
+
+        partition_id, key_map = partition_selection_to_id(partition_set)
+        configured_partition_id = derive_default_partition_id(dataset_id)
+        if configured_partition_id and configured_partition_id != partition_id:
+            return JSONResponse(
+                content=ResponseSchema(
+                    status="error",
+                    message="Default partition ID does not match default partition set.",
+                    error=(
+                        f"Configured default_partition_id '{configured_partition_id}' "
+                        f"does not match resolved ID '{partition_id}'."
+                    ),
+                    query=str(request.url),
+                ).model_dump(),
+                status_code=400,
+            )
+
+        try:
+            status_dir = get_partition_status_dir(dataset_id, partition_id)
+            status_path = get_partition_status_path(dataset_id, partition_id)
+            config_path = os.path.join(status_dir, "default_partition_config.json")
+            cli_output_dir = dataset_info.get("init_output_dir")
+            if cli_output_dir:
+                cli_output_dir = resolve_dataset_path(
+                    dataset_info, "init_output_dir"
+                )
+            else:
+                cli_output_dir = get_dataset_artifact_root(dataset_id)
+            artifact_file_prefix = dataset_info.get(
+                "default_artifact_file_prefix", "default_partition"
+            )
+            output_name = dataset_info.get("default_output_name", artifact_file_prefix)
+            artifact_dir = dataset_info.get("default_artifact_dir")
+            if artifact_dir:
+                artifact_dir = resolve_dataset_path(
+                    dataset_info, "default_artifact_dir"
+                )
+            else:
+                artifact_dir = os.path.join(
+                    cli_output_dir, "partition", artifact_file_prefix
+                )
+        except (FileNotFoundError, OSError, ValueError) as e:
+            return JSONResponse(
+                content=ResponseSchema(
+                    status="error",
+                    message="Default partition analysis could not be queued.",
+                    error=str(e),
+                    query=str(request.url),
+                ).model_dump(),
+                status_code=400,
+            )
+
+        status = read_run_status_file(dataset_id, partition_id)
+        normalized_state = normalise_run_state(status.get("state", "missing"))
+        is_active = initialising_status_is_active(
+            status
+        ) or partition_claim_is_active(status_path)
+        if is_active:
+            return JSONResponse(
+                content=ResponseSchema(
+                    status="success",
+                    message="Default partition analysis is already queued.",
+                    data={
+                        "dataset_id": dataset_id,
+                        "partition_id": partition_id,
+                        "key_map": key_map,
+                        "status": "initialising",
+                        "message": status.get("message", ""),
+                        "updated_at": status.get("updated_at"),
+                    },
+                    query=str(request.url),
+                ).model_dump(),
+                status_code=202,
+            )
+        if normalized_state == "initialising":
+            recovered_at = utc_timestamp()
+            write_partition_status_file(
+                status_path,
+                {
+                    **status,
+                    "state": "error",
+                    "message": "Default partition initialization was abandoned.",
+                    "updated_at": recovered_at,
+                    "finished_at": recovered_at,
+                    "error": {
+                        "code": "stale_initialising",
+                        "message": (
+                            "No live worker was found for this initialising run."
+                        ),
+                    },
+                },
+            )
+            release_partition_claim(status_path, status.get("run_id", ""))
+
+        if normalized_state == "ready" and not force:
+            return JSONResponse(
+                content=ResponseSchema(
+                    status="success",
+                    message="Default partition is already ready.",
+                    data={
+                        "dataset_id": dataset_id,
+                        "partition_id": partition_id,
+                        "key_map": key_map,
+                        "status": normalized_state,
+                        "message": status.get("message", ""),
+                        "updated_at": status.get("updated_at"),
+                        "expires_at": status.get("expires_at"),
+                    },
+                    query=str(request.url),
+                ).model_dump(),
+                status_code=200,
+            )
+
+        run_id = acquire_partition_claim(status_path)
+        if not run_id:
+            latest_status = read_run_status_file(dataset_id, partition_id)
+            return JSONResponse(
+                content=ResponseSchema(
+                    status="success",
+                    message="Default partition analysis is already queued.",
+                    data={
+                        "dataset_id": dataset_id,
+                        "partition_id": partition_id,
+                        "key_map": key_map,
+                        "status": normalise_run_state(
+                            latest_status.get("state", "initialising")
+                        ),
+                        "message": latest_status.get("message", ""),
+                        "updated_at": latest_status.get("updated_at"),
+                    },
+                    query=str(request.url),
+                ).model_dump(),
+                status_code=202,
+            )
+
+        started_at = utc_timestamp()
+        write_partition_status_file(
+            status_path,
+            {
+                "schema_version": 1,
+                "run_name": "default",
+                "dataset_id": dataset_id,
+                "partition_id": partition_id,
+                "run_id": run_id,
+                "state": "initialising",
+                "message": "Default partition analysis has been claimed.",
+                "started_at": started_at,
+                "updated_at": started_at,
+                "error": None,
+                "output_name": output_name,
+                "artifact_dir": artifact_dir,
+                "artifact_file_prefix": artifact_file_prefix,
+            },
+        )
+
+        try:
+            os.makedirs(status_dir, exist_ok=True)
+            os.makedirs(artifact_dir, exist_ok=True)
+            with open(config_path, "w") as file:
+                json.dump(default_partition_config_rows(partition_set), file, indent=2)
+                file.write("\n")
+            command = build_dataset_init_command(
+                dataset_id=dataset_id,
+                dataset_info=dataset_info,
+                partition_id=partition_id,
+                config_path=config_path,
+                output_dir=cli_output_dir,
+                status_path=status_path,
+            )
+        except (FileNotFoundError, OSError, ValueError) as e:
+            failed_at = utc_timestamp()
+            write_status_if_current_run(
+                status_path,
+                run_id,
+                {
+                    "schema_version": 1,
+                    "run_name": "default",
+                    "dataset_id": dataset_id,
+                    "partition_id": partition_id,
+                    "run_id": run_id,
+                    "state": "error",
+                    "message": "Default partition analysis setup failed.",
+                    "started_at": started_at,
+                    "updated_at": failed_at,
+                    "finished_at": failed_at,
+                    "error": {
+                        "code": "setup_failed",
+                        "message": str(e),
+                    },
+                    "output_name": output_name,
+                    "artifact_dir": artifact_dir,
+                    "artifact_file_prefix": artifact_file_prefix,
+                },
+            )
+            release_partition_claim(status_path, run_id)
+            return JSONResponse(
+                content=ResponseSchema(
+                    status="error",
+                    message="Default partition analysis could not be queued.",
+                    error=str(e),
+                    query=str(request.url),
+                ).model_dump(),
+                status_code=400,
+            )
+
+        write_partition_status_file(
+            status_path,
+            {
+                "schema_version": 1,
+                "run_name": "default",
+                "dataset_id": dataset_id,
+                "partition_id": partition_id,
+                "run_id": run_id,
+                "state": "initialising",
+                "message": "Default partition analysis has been queued.",
+                "started_at": started_at,
+                "updated_at": started_at,
+                "error": None,
+                "output_name": output_name,
+                "artifact_dir": artifact_dir,
+                "artifact_file_prefix": artifact_file_prefix,
+            },
+        )
+        asyncio.create_task(
+            run_dataset_init_command(
+                command=command,
+                status_path=status_path,
+                dataset_id=dataset_id,
+                partition_id=partition_id,
+                run_id=run_id,
+                output_name=output_name,
+                artifact_dir=artifact_dir,
+                artifact_file_prefix=artifact_file_prefix,
+                started_at=started_at,
+            )
+        )
+
+        return JSONResponse(
+            content=ResponseSchema(
+                status="success",
+                message="Default partition analysis has been queued.",
+                data={
+                    "dataset_id": dataset_id,
+                    "partition_id": partition_id,
+                    "key_map": key_map,
+                    "status": "initialising",
+                    "status_path": status_path,
+                    "config_path": config_path,
+                    "output_dir": cli_output_dir,
+                    "artifact_dir": artifact_dir,
+                },
+                query=str(request.url),
+            ).model_dump(),
+            status_code=202,
+        )
+    except Exception as e:
+        return JSONResponse(
+            content=ResponseSchema(
+                status="error",
+                message="Internal Server Error",
+                error=str(e),
+                query=str(request.url),
+            ).model_dump(),
+            status_code=500,
+        )
+
+
+@router.post("/kinfin/partitions/status", response_model=ResponseSchema)
+async def get_partition_statuses_batch(
+    payload: PartitionStatusBatchRequest,
+    request: Request,
+):
+    try:
+        dataset_id = payload.dataset_id
+        partition_ids = payload.partition_ids
+
+        statuses = {
+            partition_id: read_run_status_file(dataset_id, partition_id)
+            for partition_id in partition_ids
+        }
+        response = {
+            partition_id: {
+                "dataset_id": dataset_id,
+                "partition_id": partition_id,
+                "status": status.get("state", "missing"),
+                "message": status.get("message", ""),
+                "updated_at": status.get("updated_at"),
+                "expires_at": status.get("expires_at"),
+            }
+            for partition_id, status in statuses.items()
+        }
+
+        return JSONResponse(
+            content=ResponseSchema(
+                status="success",
+                message="Partition statuses retrieved successfully.",
+                data=response,
+                query=str(request.url),
+            ).model_dump(),
+            status_code=200,
+        )
+    except Exception as e:
+        return JSONResponse(
+            content=ResponseSchema(
+                status="error",
+                message="Internal Server Error",
+                error=str(e),
+                query=str(request.url),
+            ).model_dump(),
+            status_code=500,
+        )
+
+
+def table_error_response(request: Request, error: Exception) -> JSONResponse:
+    """
+    Build an error response for a failed dataset table read.
+
+    Missing table files return 404; invalid requests (e.g. unknown fields or a
+    key map that would merge table labels) return 400.
+    """
+    not_found = isinstance(error, FileNotFoundError)
+    return JSONResponse(
+        content=ResponseSchema(
+            status="error",
+            message="Table not found." if not_found else "Invalid table request.",
+            error=str(error),
+            query=str(request.url),
+        ).model_dump(),
+        status_code=404 if not_found else 400,
+    )
+
+
+@router.get("/kinfin/datasets/{dataset_id}/summary", response_model=ResponseSchema)
+async def get_dataset_summary(
+    request: Request,
+    dataset_id: str,
+    fields: Optional[List[str]] = Query(default=None),
+    key_map: Optional[str] = Query(
+        default=None,
+        description="JSON key map returned by /kinfin/partitions/resolve",
+    ),
+    sort_by: Optional[str] = Query(default=None),
+    sort_order: str = Query(default="asc"),
+    page: int = Query(default=1, ge=1),
+    size: int = Query(default=20, ge=1),
+):
+    try:
+        parsed_key_map = parse_key_map_query(key_map)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    partition_id = derive_default_partition_id(dataset_id)
+    try:
+        file_path = get_partition_artifact_path(
+            dataset_id=dataset_id,
+            partition_name=partition_id,
+            artifact_type="partition",
+            artifact_file="summary",
+            kind="table",
+        )
+
+        df_rows, total_pages = read_table_payload(
+            file_path=file_path,
+            table_name="summary",
+            requested_fields=fields,
+            filters=[],
+            sort_by=sort_by,
+            sort_order=sort_order,
+            page=page,
+            size=size,
+            key_map=parsed_key_map,
+        )
+    except (FileNotFoundError, ValueError) as e:
+        return table_error_response(request, e)
+
+    return JSONResponse(
+        content=ResponseSchema(
+            status="success",
+            message="Dataset summary retrieved successfully.",
+            data={
+                "dataset_id": dataset_id,
+                "partition_id": partition_id,
+                "summary": df_rows,
+                "current_page": page,
+                "total_pages": total_pages,
+            },
+            query=str(request.url),
+        ).model_dump(),
+        status_code=200,
+    )
+
+
+class DatasetSummaryRequest(BaseModel):
+    dataset_id: str
+    partition_id: Optional[str] = None
+    key_map: Optional[Dict[str, int | str]] = None
+    fields: List[str] = Field(default_factory=list)
+    filters: List[dict[str, Any]] = Field(default_factory=list)
+    sort_by: Optional[str] = None
+    sort_order: str = "asc"
+    page: int = 1
+    size: int = 20
+
+    @field_validator("key_map")
+    @classmethod
+    def validate_key_map_field(cls, value):
+        return validate_key_map(value)
+
+
+@router.post("/kinfin/datasets/summary", response_model=ResponseSchema)
+async def post_dataset_summary(payload: DatasetSummaryRequest, request: Request):
+    dataset_id = payload.dataset_id
+    partition_id = payload.partition_id if hasattr(payload, "partition_id") else None
+    if not partition_id or partition_id == "default":
+        partition_id = derive_default_partition_id(dataset_id)
+    print(f"Fetching summary for dataset_id: {dataset_id}, partition_id: {partition_id}")
+    try:
+        file_path = get_partition_artifact_path(
+            dataset_id=dataset_id,
+            partition_name=partition_id,
+            artifact_type="partition",
+            artifact_file="summary",
+            kind="table",
+        )
+
+        df_rows, total_pages = read_table_payload(
+            file_path=file_path,
+            table_name="summary",
+            requested_fields=payload.fields,
+            filters=payload.filters,
+            sort_by=payload.sort_by,
+            sort_order=payload.sort_order,
+            page=payload.page,
+            size=payload.size,
+            key_map=payload.key_map,
+        )
+    except (FileNotFoundError, ValueError) as e:
+        return table_error_response(request, e)
+
+    return JSONResponse(
+        content=ResponseSchema(
+            status="success",
+            message="Dataset summary retrieved successfully.",
+            data={
+                "dataset_id": dataset_id,
+                "partition_id": partition_id,
+                "summary": df_rows,
+                "current_page": payload.page,
+                "total_pages": total_pages,
+            },
+            query=str(request.url),
+        ).model_dump(),
+        status_code=200,
+    )
+
+
+@router.get("/kinfin/datasets/{dataset_id}/tally", response_model=ResponseSchema)
+async def get_dataset_tally(
+    request: Request,
+    dataset_id: str,
+    tally_field: str = Query(default="EC"),
+    sort_by: Optional[str] = Query(default=None),
+    sort_order: str = Query(default="asc"),
+    page: int = Query(default=1, ge=1),
+    size: int = Query(default=20, ge=1),
+):
+    if tally_field not in ["EC", "SC"]:
+        return JSONResponse(
+            content=ResponseSchema(
+                status="error",
+                message=f"Invalid tally field: {tally_field}. Must be one of ['EC', 'SC'].",
+                error="invalid_tally_field",
+                query=str(request.url),
+            ).model_dump(),
+            status_code=400,
+        )
+
+    file_path = get_common_artifact_path(
+        dataset_id=dataset_id,
+        artifact_type="tally",
+        artifact_file=f"orthogroups.{tally_field}.tally",
+        kind="table",
+    )
+
+    df_rows, total_pages = read_table_payload(
+        file_path=file_path,
+        table_name="tally",
+        requested_fields=[tally_field],
+        filters=[],
+        sort_by=sort_by,
+        sort_order=sort_order,
+        page=page,
+        size=size,
+    )
+
+    return JSONResponse(
+        content=ResponseSchema(
+            status="success",
+            message="Dataset tally retrieved successfully.",
+            data={
+                "dataset_id": dataset_id,
+                "tally": df_rows,
+                "current_page": page,
+                "total_pages": total_pages,
+            },
+            query=str(request.url),
+        ).model_dump(),
+        status_code=200,
+    )
+
+
+class DatasetTableRequest(BaseModel):
+    dataset_id: str
+    table_name: str = "summary"
+    partition_id: Optional[str] = None
+    key_map: Optional[Dict[str, int | str]] = None
+    subset: Optional[List[str]] = None
+    fields: List[str] = Field(default_factory=list)
+    filters: List[dict[str, Any]] = Field(default_factory=list)
+    sort_by: Optional[str] = None
+    sort_order: str = "asc"
+    page: int = 1
+    size: int = 20
+
+    @field_validator("key_map")
+    @classmethod
+    def validate_key_map_field(cls, value):
+        return validate_key_map(value)
+
+
+@router.post("/kinfin/datasets/table", response_model=ResponseSchema)
+async def post_dataset_table(payload: DatasetTableRequest, request: Request):
+    dataset_id = payload.dataset_id
+    partition_id = payload.partition_id if hasattr(payload, "partition_id") else None
+    if not partition_id or partition_id == "default":
+        partition_id = derive_default_partition_id(dataset_id)
+    table_name = payload.table_name if hasattr(payload, "table_name") else "summary"
+    if table_name == "partition":
+        if not payload.subset or not isinstance(payload.subset, list) or len(payload.subset) != 2:
+            return JSONResponse(
+                content=ResponseSchema(
+                    status="error",
+                    message="Subset of cluster IDs must be provided for 'partition' table.",
+                    error="missing_subset",
+                    query=str(request.url),
+                ).model_dump(),
+                status_code=400,
+            )
+        # Subsets are given as display labels; the file is named with table labels.
+        subset = translate_keymap_fields(payload.subset, payload.key_map, reverse=True)
+        try:
+            validate_partition_labels(
+                label for label in subset if label != REMAINDER_LABEL
+            )
+        except ValueError as e:
+            return table_error_response(request, e)
+        table_name = f"{'_vs_'.join(subset)}.partition"
+    print(f"Fetching table for dataset_id: {dataset_id}, partition_id: {partition_id}")
+    try:
+        file_path = get_partition_artifact_path(
+            dataset_id=dataset_id,
+            partition_name=partition_id,
+            artifact_type="partition",
+            artifact_file=table_name,
+            kind="table",
+        )
+
+        df_rows, total_pages = read_table_payload(
+            file_path=file_path,
+            table_name=payload.table_name,
+            requested_fields=payload.fields,
+            filters=payload.filters,
+            sort_by=payload.sort_by,
+            sort_order=payload.sort_order,
+            page=payload.page,
+            size=payload.size,
+            key_map=payload.key_map,
+        )
+    except (FileNotFoundError, ValueError) as e:
+        return table_error_response(request, e)
+
+    return JSONResponse(
+        content=ResponseSchema(
+            status="success",
+            message="Dataset table retrieved successfully.",
+            data={
+                "dataset_id": dataset_id,
+                "partition_id": partition_id,
+                "table": df_rows,
+                "current_page": payload.page,
+                "total_pages": total_pages,
+            },
+            query=str(request.url),
+        ).model_dump(),
+        status_code=200,
+    )

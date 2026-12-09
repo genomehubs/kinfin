@@ -1,0 +1,26 @@
+[
+  {
+    "id": "keymap_user_labels",
+    "name": "Key map example (user labels)",
+    "version": "v1.0",
+    "description": "Real CLI output (src_new) for the nematode test data, subset labels as written by the user.",
+    "status_root": ".",
+    "artifact_root": "artifacts/user_labels",
+    "artifacts": {
+      "partition": "partition"
+    },
+    "default_partition_id": "804b707a77993f0b"
+  },
+  {
+    "id": "keymap_canonical_labels",
+    "name": "Key map example (canonical labels)",
+    "version": "v1.0",
+    "description": "Real CLI output (src_new) for the nematode test data with the clade labels replaced by canonical IDs (n16=0, n15=1, out=2, n11=3).",
+    "status_root": ".",
+    "artifact_root": "artifacts/canonical_labels",
+    "artifacts": {
+      "partition": "partition"
+    },
+    "default_partition_id": "804b707a77993f0b"
+  }
+]

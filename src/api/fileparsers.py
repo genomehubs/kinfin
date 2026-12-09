@@ -1,14 +1,254 @@
-import csv
 import json
+from pathlib import Path
 from typing import Optional, Set, Union
 
+import pandas as pd
 
-def read_tsv_file(filepath: str, delimiter: str = "\t"):
-    try:
-        with open(filepath, "r", newline="") as file:
-            yield from csv.DictReader(file, delimiter=delimiter)
-    except csv.Error as e:
-        raise ValueError(f"Error reading CSV file: {e}") from e
+from api.utils import (
+    apply_filters_to_frame,
+    get_always_visible_columns,
+    is_registered_or_keymap_dynamic_column,
+    normalise_filter_specs,
+    resolve_requested_columns,
+    translate_keymap_fields,
+    translate_keymap_labels,
+    validate_key_map,
+)
+
+
+def read_table_file(filepath: str, *, columns=None, **kwargs):
+    path = Path(filepath)
+    suffix = path.suffix.lower().lstrip(".")
+
+    if suffix == "feather":
+        return pd.read_feather(path, columns=columns, use_threads=True)
+
+    if suffix == "parquet":
+        return pd.read_parquet(path, columns=columns, use_threads=True)
+
+    if suffix in {"tsv", "csv"}:
+        sep = "\t" if suffix == "tsv" else ","
+        return pd.read_csv(path, sep=sep, usecols=columns, **kwargs)
+
+    raise ValueError(f"Unsupported table format: {suffix}")
+
+
+def sort_and_paginate_table(
+    df: pd.DataFrame,
+    *,
+    sort_by: str | None,
+    sort_order: str = "asc",
+    page: int = 1,
+    size: int = 20,
+) -> tuple[pd.DataFrame, int]:
+    if sort_by:
+        keys = [k.strip() for k in sort_by.split(",") if k.strip()]
+        for key in reversed(keys):
+            df = df.sort_values(
+                by=key, ascending=(sort_order == "asc"), na_position="last"
+            )
+    total_pages = max(1, int((len(df) + size - 1) / size))
+    start = (page - 1) * size
+    end = start + size
+    return df.iloc[start:end].copy(), total_pages
+
+
+def split_requested_fields(fields: list[str] | str | None) -> list[str]:
+    if fields is None:
+        return []
+    if isinstance(fields, str):
+        fields = [fields]
+    result = []
+    for field in fields:
+        result.extend(part.strip() for part in field.split(",") if part.strip())
+    return result
+
+
+def split_sort_fields(sort_by: str | None) -> list[str]:
+    if not sort_by:
+        return []
+    return [field.strip() for field in sort_by.split(",") if field.strip()]
+
+
+def dedupe_columns(columns: list[str] | None) -> list[str] | None:
+    if columns is None:
+        return None
+    return list(dict.fromkeys(columns))
+
+
+def validate_table_fields(
+    table_name: str,
+    fields: list[str],
+    *,
+    key_map: dict[str, int | str] | None = None,
+) -> None:
+    invalid_fields = [
+        field
+        for field in fields
+        if not is_registered_or_keymap_dynamic_column(table_name, field, key_map)
+    ]
+    if invalid_fields:
+        raise ValueError(
+            f"Column(s) {invalid_fields} not found in table registry for '{table_name}'."
+        )
+
+
+def resolve_table_output_columns(
+    table_name: str,
+    requested_fields: list[str] | str | None,
+    *,
+    key_map: dict[str, int | str] | None = None,
+) -> list[str] | None:
+    if requested_fields in ["all", ["all"]]:
+        return dedupe_columns(
+            translate_keymap_fields(
+                resolve_requested_columns(table_name, requested_fields), key_map
+            )
+        )
+
+    if requested_fields is None or requested_fields in ["default", ["default"]]:
+        columns = resolve_requested_columns(table_name, requested_fields)
+        return dedupe_columns(translate_keymap_fields(columns, key_map))
+
+    requested = split_requested_fields(requested_fields)
+    if not requested:
+        columns = get_always_visible_columns(table_name) or []
+        return dedupe_columns(translate_keymap_fields(columns, key_map))
+
+    validate_table_fields(table_name, requested, key_map=key_map)
+    columns = requested.copy()
+    for column in translate_keymap_fields(
+        get_always_visible_columns(table_name), key_map
+    ):
+        if column not in columns:
+            columns.append(column)
+    return dedupe_columns(columns)
+
+
+def resolve_table_read_columns(
+    table_name: str,
+    *,
+    requested_fields: list[str] | str | None,
+    filters: list[dict] | None,
+    sort_by: str | None,
+    key_map: dict[str, int | str] | None = None,
+) -> list[str] | None:
+    output_columns = resolve_table_output_columns(
+        table_name, requested_fields, key_map=key_map
+    )
+    if output_columns is None:
+        return None
+
+    read_columns = dedupe_columns(
+        list(translate_keymap_fields(output_columns, key_map, reverse=True))
+    )
+
+    extra_fields = split_sort_fields(sort_by)
+    if filters:
+        extra_fields.extend(
+            filter_spec.get("field")
+            for filter_spec in filters
+            if filter_spec.get("field")
+        )
+    if extra_fields:
+        validate_table_fields(table_name, extra_fields, key_map=key_map)
+    for field in translate_keymap_fields(extra_fields, key_map, reverse=True):
+        if field not in read_columns:
+            read_columns.append(field)
+    return read_columns
+
+
+def select_table_columns(
+    df: pd.DataFrame,
+    *,
+    table_name: str,
+    requested_fields: list[str] | None,
+    key_map: dict[str, int | str] | None = None,
+) -> pd.DataFrame:
+    selected_columns = resolve_table_output_columns(
+        table_name, requested_fields, key_map=key_map
+    )
+    if selected_columns is None:
+        return df
+
+    missing_columns = [
+        column for column in selected_columns if column not in df.columns
+    ]
+    if missing_columns:
+        raise ValueError(
+            f"Column(s) {missing_columns} not found in table '{table_name}'."
+        )
+    return df[selected_columns]
+
+
+def read_table_payload(
+    file_path: str,
+    *,
+    table_name: str,
+    requested_fields: list[str] | None = None,
+    filters: list[dict] | None = None,
+    sort_by: str | None = None,
+    sort_order: str = "asc",
+    page: int = 1,
+    size: int = 20,
+    key_map: dict[str, int | str] | None = None,
+) -> tuple[list[dict], int]:
+    """
+    Reads a table file, applies filters, sorts, and paginates the data.
+
+    Parameters:
+    - file_path [str]: Path to the table file.
+    - table_name [str]: Name of the table (used for validation).
+    - requested_fields [list[str] | None]: List of fields to include in the output.
+    - filters [list[dict] | None]: List of filter specifications.
+    - sort_by [str | None]: Field(s) to sort by.
+    - sort_order [str]: Sort order ('asc' or 'desc').
+    - page [int]: Page number for pagination.
+    - size [int]: Number of records per page.
+    - key_map [dict[str, int | str] | None]: Partition label key map returned
+      by /kinfin/partitions/resolve.
+
+    Returns:
+    - tuple[list[dict], int]: A tuple containing the list of records and total pages.
+    """
+    key_map = validate_key_map(key_map)
+    requested_columns = resolve_table_read_columns(
+        table_name,
+        requested_fields=requested_fields,
+        filters=filters,
+        sort_by=sort_by,
+        key_map=key_map,
+    )
+    print(
+        f"Reading table file: {file_path} with columns: {requested_columns}"
+    )  # --- IGNORE ---
+    df = read_table_file(file_path, columns=requested_columns)
+    if key_map:
+        df = translate_keymap_labels(df, key_map)
+    print(df.describe())  # --- IGNORE ---
+    if filters:
+        normalised_filters = normalise_filter_specs(table_name, filters)
+        df = apply_filters_to_frame(
+            df, table_name=table_name, filters=normalised_filters
+        )
+    df_paginated, total_pages = sort_and_paginate_table(
+        df, sort_by=sort_by, sort_order=sort_order, page=page, size=size
+    )
+    if key_map:
+        df_paginated = select_table_columns(
+            df_paginated,
+            table_name=table_name,
+            requested_fields=requested_fields,
+            key_map=key_map,
+        )
+    # Convert pandas missing values to JSON-safe Python None.
+    df_paginated = df_paginated.astype(object).where(pd.notna(df_paginated), None)
+    return df_paginated.to_dict(orient="records"), total_pages
+
+
+def read_tsv_file(filepath: str):
+    data = read_table_file(filepath)
+    yield from data.to_dict(orient="records")
 
 
 def split_to_set(value: Optional[str]) -> Optional[Set[str]]:
@@ -72,6 +312,20 @@ def parse_taxon_counts_file(
             result[cluster_id] = filtered_values
 
     return result
+
+
+def parse_clustering_summary_file(filepath: str):
+    """
+    Parses a clustering summary JSON file and returns a dictionary of clustering summary entries.
+
+    Args:
+        filepath (str): The path to the clustering summary JSON file.
+
+    Returns:
+        dict: A dictionary containing clustering summary entries.
+    """
+    table = read_table_file(filepath)
+    return table.to_dict(orient="records")
 
 
 def parse_cluster_summary_file(
