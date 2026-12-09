@@ -25,6 +25,8 @@ EPILOG = """"""
 
 LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
+X = -1e-06
+
 
 def str_or_none(value):
     msg = f"must be a string or None (not '{value}')"
@@ -192,6 +194,7 @@ def label_results(
     bins=[],
     n=False,
     a=False,
+    x=X,
 ):
     if result.dtype != "category":
         result = result.astype("category")
@@ -212,7 +215,12 @@ def label_results(
             sys.exit(1)
     else:
         labels = [str(interval).replace(" ", "") for interval in intervals]
+    # rename first bin
+    labels = [label.replace(f"({X},", "[0.0,") for label in labels]
+    # print(f"label_results:{result=}")
+    # print(f"label_results:{labels=}")
     result = result.cat.rename_categories(labels)
+    # print(f"label_results:{result=}")
     return (result, labels)
 
 
@@ -279,6 +287,7 @@ def process_file(args):
         bins=bins,
         n=args.n,
         a=args.a,
+        x=args.x,
     )
     df.insert(
         loc=args.c,
