@@ -5,6 +5,20 @@
     "version": "v1.0",
     "date": "2025-05-10",
     "description": "Clustering of all nematodes proteomes using standard parameters.",
+    "path": "nematodes",
+    "linkouts": [
+      {
+        "name": "Ensembl",
+        "url_template": "https://ensembl.example.com/search?q={clusterId}",
+        "icon": "ensembl.svg",
+        "description": "Link to EnsemblDB cluster entry"
+      },
+      {
+        "name": "OrthoDB",
+        "url_template": "https://www.orthodb.org/?query={clusterId}",
+        "icon": "orthodb.svg",
+        "description": "View in OrthoDB"
+      }
     "status_root": ".",
     "artifact_root": "~/data/nems",
     "artifacts": {
@@ -49,6 +63,7 @@
     "version": "v1.1",
     "date": "2025-06-01",
     "description": "Subset of mollusc proteomes filtered by assembly metrics and clustered with adjusted inflation parameter.",
-    "path": "molluscdb"
+    "path": "molluscdb",
+    "linkouts": []
   }
 ]
