@@ -2,8 +2,9 @@ import { useGetColumnDescriptionsQuery } from "../store/api";
 import { useMemo } from "react";
 
 export default function useColumnDescriptionsSets() {
+  // Request the largest page so every legacy table's columns are included.
   const { data, isLoading, isFetching, error, refetch } =
-    useGetColumnDescriptionsQuery();
+    useGetColumnDescriptionsQuery({ size: 100 });
 
   // Normalize response to always be an array. Server sometimes returns
   // an envelope like { message, status, data: [...] }.

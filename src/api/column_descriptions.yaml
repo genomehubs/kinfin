@@ -1,6 +1,312 @@
+# Column descriptions: the single source of truth for /kinfin/column-descriptions
+# and for the column registry used by the dataset table endpoints.
+#
+# Each table has:
+# - file: the output file name pattern the table is read from
+# - legacy: true for outputs of the legacy session-based CLI (served by
+#   /kinfin/cluster-summary, /kinfin/attribute-summary, /kinfin/cluster-metrics
+#   and /kinfin/counts-by-taxon). Legacy tables are not part of the column
+#   registry and do not reserve partition labels.
+# - columns: keyed by column name as written in the file, each with
+#   - description
+#   - name: display name (partition tables)
+#   - aliases: other names accepted in requests (partition tables)
+#   - code: 3-digit code used to select legacy columns (e.g. CS_code=001042)
+#   - display_alias: legacy display name, returned as `alias`
+#   - default_visible / always_visible
+#   - type
+# In legacy column names, X, TAXON and non_TAXON stand for a taxon or taxon set.
+#
+# Legacy tables are listed first so that they fill the first page of the
+# unfiltered /kinfin/column-descriptions response, as the UI expects.
 tables:
-  lengths:
+  cluster_counts_by_taxon:
+    legacy: true
+    file: cluster_counts_by_taxon.txt
     columns:
+      cluster_id:
+        code: '001'
+        description: Unique identifier for cluster
+        default_visible: true
+      X_protein_count:
+        code: '002'
+        description: Count of proteins of taxon X
+        default_visible: false
+  cluster_summary:
+    legacy: true
+    file: '*.cluster_summary.txt'
+    columns:
+      cluster_id:
+        code: '052'
+        description: Unique identifier for cluster
+        default_visible: true
+      cluster_protein_count:
+        code: '042'
+        description: Count of proteins
+        display_alias: cluster_protein_count
+        default_visible: true
+      protein_median_count:
+        code: '043'
+        description: Median count of proteins
+        display_alias: protein_median_count
+        default_visible: true
+      TAXON_count:
+        code: '044'
+        description: Count of taxa
+        display_alias: cluster_taxa_count
+        default_visible: true
+      attribute:
+        code: '045'
+        description: Attribute
+        display_alias: attribute
+        default_visible: false
+      attribute_cluster_type:
+        code: '046'
+        description: Attribute cluster type
+        display_alias: attribute_cluster_type
+        default_visible: false
+      protein_span_mean:
+        code: '047'
+        description: Mean protein span
+        display_alias: protein_span_mean
+        default_visible: false
+      protein_span_sd:
+        code: 048
+        description: Standard deviation protein span
+        display_alias: protein_span_sd
+        default_visible: false
+      protein_counts_X_count:
+        code: 049
+        description: Count of proteins of taxset X
+        display_alias: X_protein_count
+        default_visible: false
+      protein_counts_X_median:
+        code: '050'
+        description: Median count of proteins of taxset X
+        display_alias: X_protein_median
+        default_visible: false
+      protein_counts_X_cov:
+        code: '051'
+        description: Proportion of taxa present in taxset X
+        display_alias: X_cov
+        default_visible: false
+  attribute_metrics:
+    legacy: true
+    file: '*.attribute_metrics.txt'
+    columns:
+      attribute:
+        code: '003'
+        description: Name of attribute
+        default_visible: false
+      taxon_set:
+        code: '004'
+        description: Name of Taxset
+        display_alias: taxset
+        default_visible: true
+      cluster_total_count:
+        code: '005'
+        description: Count of clusters with Taxset as member
+        display_alias: taxset_cluster_count
+        default_visible: true
+      protein_total_count:
+        code: '006'
+        description: Count of proteins from Taxset
+        display_alias: taxset_protein_count
+        default_visible: true
+      protein_total_span:
+        code: '007'
+        description: Count of amino acids in proteins from Taxset
+        display_alias: taxset_protein_span
+        default_visible: false
+      singleton_cluster_count:
+        code: 008
+        description: Count of singleton clusters (contain only one protein)
+        display_alias: taxset_singleton_cluster_count
+        default_visible: false
+      singleton_protein_count:
+        code: 009
+        description: Number of proteins in singleton clusters (NOT NEEDED)
+        default_visible: false
+      singleton_protein_span:
+        code: '010'
+        description: Count of amino acids in singleton clusters
+        display_alias: taxset_singleton_protein_span
+        default_visible: false
+      specific_cluster_count:
+        code: '011'
+        description: Count of specific, non-singleton clusters
+        display_alias: taxset_specific_cluster_count
+        default_visible: false
+      specific_protein_count:
+        code: '012'
+        description: Count of proteins in specific, non-singleton clusters
+        display_alias: taxset_specific_protein_count
+        default_visible: false
+      specific_protein_span:
+        code: '013'
+        description: Count of amino acids in specific, non-singleton clusters
+        display_alias: taxset_specific_protein_span
+        default_visible: false
+      shared_cluster_count:
+        code: '014'
+        description: Count of shared clusters
+        display_alias: taxset_shared_cluster_count
+        default_visible: false
+      shared_protein_count:
+        code: '015'
+        description: Count of proteins in shared clusters
+        display_alias: taxset_shared_protein_count
+        default_visible: false
+      shared_protein_span:
+        code: '016'
+        description: Count of amino acids in shared clusters
+        display_alias: taxset_shared_protein_span
+        default_visible: false
+      specific_cluster_true_1to1_count:
+        code: '017'
+        description: Count of specific, 1:1-orthologue-clusters
+        display_alias: taxset_specific_cluster_true_1to1_count
+        default_visible: false
+      specific_cluster_fuzzy_count:
+        code: 018
+        description: Count of specific, fuzzy-orthologue-clusters
+        display_alias: taxset_specific_cluster_fuzzy_count
+        default_visible: false
+      shared_cluster_true_1to1_count:
+        code: 019
+        description: Count of shared, 1:1-orthologue-clusters
+        display_alias: taxset_shared_cluster_true_1to1_count
+        default_visible: false
+      shared_cluster_fuzzy_count:
+        code: '020'
+        description: Count of shared, fuzzy-orthologue clusters
+        display_alias: taxset_shared_cluster_fuzzy_count
+        default_visible: false
+      absent_cluster_total_count:
+        code: '021'
+        description: Count of clusters from which members of Taxset are absent
+        display_alias: taxset_cluster_absent_count
+        default_visible: false
+      absent_cluster_singleton_count:
+        code: '022'
+        description: Count of singleton clusters from which members of Taxset are absent
+        display_alias: taxset_singleton_cluster_absent_count
+        default_visible: false
+      absent_cluster_specific_count:
+        code: '023'
+        description: Count of specific clusters from which members of Taxset are absent
+        display_alias: taxset_specific_cluster_absent_count
+        default_visible: false
+      absent_cluster_shared_count:
+        code: '024'
+        description: Count of shared clusters from which members of Taxset are absent
+        display_alias: taxset_shared_cluster_absent_count
+        default_visible: false
+      TAXON_count:
+        code: '025'
+        description: Count of members in Taxset
+        display_alias: taxset_taxa_count
+        default_visible: false
+      TAXON_taxa:
+        code: '026'
+        description: Names of members in Taxset
+        display_alias: taxset_names
+        default_visible: false
+  cluster_metrics:
+    legacy: true
+    file: '*.cluster_metrics.txt'
+    columns:
+      cluster_id:
+        code: '052'
+        description: Cluster Id
+        display_alias: cluster Id
+        default_visible: true
+      cluster_status:
+        code: '027'
+        description: Presence of members in Taxset
+        display_alias: taxset presence
+        default_visible: false
+      cluster_type:
+        code: 028
+        description: Cluster type regarding Taxset
+        display_alias: taxset cluster type
+        default_visible: true
+      counts_cluster_protein_count:
+        code: 029
+        description: Count of proteins
+        display_alias: cluster protein count
+        default_visible: true
+      counts_cluster_proteome_count:
+        code: '030'
+        description: Count of taxa
+        display_alias: cluster taxa count
+        default_visible: false
+      counts_TAXON_protein_count:
+        code: '031'
+        description: Count of proteins from Taxset
+        display_alias: taxset protein count
+        default_visible: true
+      counts_TAXON_mean_count:
+        code: '032'
+        description: Mean count of proteins per taxon in Taxset
+        display_alias: taxset mean protein_count
+        default_visible: false
+      counts_non_taxon_mean_count:
+        code: '033'
+        description: Mean count of proteins per taxon NOT in Taxset
+        display_alias: background mean protein count
+        default_visible: false
+      representation:
+        code: '034'
+        description: Enrichment or depletion in mean proteins count of Taxset vs background
+        display_alias: representation test result
+        default_visible: false
+      log2_mean(TAXON/others):
+        code: '035'
+        description: Protein count representation test based on 'taxset_mean_protein_count' and 'background_mean_protein_count'
+        display_alias: representation test numeric
+        default_visible: false
+      pvalue(TAXON vs. others):
+        code: '036'
+        description: p-value of the protein count representation test
+        display_alias: representation test pvalue
+        default_visible: false
+      coverage_TAXON_coverage:
+        code: '037'
+        description: Proportion of taxa in Taxset present in the cluster
+        display_alias: taxset taxa coverage
+        default_visible: false
+      coverage_TAXON_count:
+        code: 038
+        description: Count of taxa in Taxset present in the cluster
+        display_alias: taxset taxa count
+        default_visible: false
+      coverage_non_TAXON_count:
+        code: 039
+        description: Count of background taxa present in the cluster
+        display_alias: background taxa count
+        default_visible: false
+      TAXON_taxa:
+        code: '040'
+        description: Names of taxa in Taxset present in the cluster
+        display_alias: taxset taxa names
+        default_visible: false
+      non_TAXON_taxa:
+        code: '041'
+        description: Names of background taxa present in the cluster
+        display_alias: background taxa names
+        default_visible: false
+  lengths:
+    file: <label>.lengths.<format>
+    columns:
+      orthogroup_id:
+        aliases:
+          - OG
+        description: The unique identifier for the orthogroup
+        name: Orthogroup ID
+        default_visible: true
+        always_visible: true
+        type: string
       EL_mean:
         aliases: []
         description: The mean length of sequences in the partition subset
@@ -13,9 +319,12 @@ tables:
         name: Length Standard Deviation
         default_visible: true
         type: float
-      # File also has <partition>_EL_min and <partition>_EL_max columns, but these are not included in the column registry as they are not used in the API.
+      # File also has per-subset <tag>_EL_mean and <tag>_EL_sd columns, which are not listed as their names depend on the subset labels.
   partition:
+    file: <label>.<TG1>_vs_<TG2>.partition.<format>
     columns:
+      # Per-subset columns (SC_TG1, SP_TG1, EC_TG1, EC_mean_TG1, EC_median_TG1,
+      # CSP_TG1, l2m_TG1_TG2 and the TG2 equivalents) are not listed yet.
       # {"orthogroup_id":"OG0000000","OT":"shared","SC":10,"SC_TG1":2,"SP_TG1":1.0,"SC_TG2":8,"SP_TG2":0.800000011920929,"EC":608,"EC_TG1":10,"EC_TG2":598,"EC_mean":60.79999923706055,"EC_mean_TG1":5.0,"EC_mean_TG2":74.75,"l2m_TG1_TG2":-3.902073621749878,"pvalue":0.04949123039841652,"EC_median":37.5,"EC_median_TG1":5.0,"EC_median_TG2":41.0,"CT":"no_cog","CSP":0.0,"CSP_TG1":0.0}
       orthogroup_id:
         aliases:
@@ -28,7 +337,7 @@ tables:
       OT:
         aliases:
           - orthogroup_type
-        description: The type of orthogroup, either "shared" or "specific"
+        description: The type of orthogroup relative to the first subset (TG1), e.g. "shared", "specific", "singleton" or "absent"
         name: Orthogroup Type
         default_visible: true
         type: string
@@ -47,7 +356,38 @@ tables:
         name: Element Count
         default_visible: true
         type: integer
+      EC_mean:
+        aliases: []
+        description: The mean element count across all samples
+        name: Mean Element Count
+        default_visible: false
+        type: float
+      EC_median:
+        aliases: []
+        description: The median element count across all samples
+        name: Median Element Count
+        default_visible: false
+        type: float
+      pvalue:
+        aliases: []
+        description: The p-value of the test comparing element counts between the two subsets (TG1 and TG2)
+        name: P-value
+        default_visible: false
+        type: float
+      CT:
+        aliases: []
+        description: The single-copy (COG) type of the orthogroup in the first subset (TG1), "true_cog" if every TG1 sample has the target count, "fuzzy_cog" if enough are within the count range, otherwise "no_cog"
+        name: Cluster Type
+        default_visible: false
+        type: string
+      CSP:
+        aliases: []
+        description: The proportion of all samples with the target element count (single-copy by default)
+        name: Single-Copy Proportion
+        default_visible: false
+        type: float
   summary:
+    file: <label>.summary.<format>
     columns:
       label:
         aliases:
@@ -167,6 +507,7 @@ tables:
         default_visible: false
         type: integer
   tally:
+    file: orthogroups.<EC|SC>.tally.<format>
     columns:
       EC:
         aliases:
