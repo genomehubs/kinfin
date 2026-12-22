@@ -1150,6 +1150,209 @@ def get_common_artifact_path(
     )
 
 
+# Static plot images written by the CLI, keyed by the `plot` option of the
+# /kinfin/image endpoint. `scope` says what selects the file:
+# - dataset: one image for the whole dataset (shared by every partition)
+# - partition: one image per partition run (may be split into pages)
+# - subset: one image per pair of subsets in the partition
+# `artifact_type` is the dataset `artifacts` key holding the plot directory.
+IMAGE_PLOTS: dict[str, dict[str, str]] = {
+    "tally": {"artifact_type": "tally", "scope": "dataset"},
+    "curve": {"artifact_type": "curve", "scope": "partition"},
+    "volcano": {"artifact_type": "volcano", "scope": "subset"},
+}
+# Legacy /kinfin/plot names for the equivalent images.
+IMAGE_PLOT_ALIASES = {
+    "rarefaction-curve": "curve",
+    "cluster-size-distribution": "tally",
+}
+IMAGE_MEDIA_TYPES = {
+    "png": "image/png",
+    "svg": "image/svg+xml",
+    "pdf": "application/pdf",
+}
+PARTITION_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*$")
+
+
+def resolve_image_plot(plot: str) -> str:
+    """
+    Return the canonical image plot name for a plot option or legacy alias.
+
+    Raises:
+    - ValueError: If the plot is not supported.
+    """
+    name = IMAGE_PLOT_ALIASES.get(plot, plot)
+    if name not in IMAGE_PLOTS:
+        supported = sorted([*IMAGE_PLOTS, *IMAGE_PLOT_ALIASES])
+        raise ValueError(f"Invalid plot '{plot}'. Must be one of {supported}.")
+    return name
+
+
+def resolve_image_partition_id(dataset_id: str, partition_id: str) -> str:
+    """
+    Check the dataset exists and return the partition ID to read, replacing
+    ``default`` with the dataset's default partition ID.
+
+    Raises:
+    - LookupError: If the dataset is unknown or has no default partition.
+    - ValueError: If the partition ID is malformed.
+    """
+    if dataset_id not in DATASETS:
+        raise LookupError(f"Dataset '{dataset_id}' not found.")
+    if partition_id == "default":
+        if not (default_id := derive_default_partition_id(dataset_id)):
+            raise LookupError(f"Dataset '{dataset_id}' has no default partition.")
+        return default_id
+    # Partition IDs are used in file paths, so allow no separators.
+    if not PARTITION_ID_PATTERN.match(partition_id):
+        raise ValueError(f"Invalid partition ID '{partition_id}'.")
+    return partition_id
+
+
+def get_partition_label(dataset_id: str, partition_name: str) -> str:
+    """
+    Return the label the CLI used to name a ready partition's output files
+    (e.g. ``clade`` in ``clade.n16_vs_n15.volcano.png``).
+
+    Raises:
+    - LookupError: If the partition has no status file.
+    - ValueError: If the partition is not ready or has no output name.
+    """
+    status = read_run_status_file(dataset_id, partition_name)
+    if (status.get("error") or {}).get("code") == "not_found":
+        raise LookupError(
+            f"Partition '{partition_name}' not found for dataset '{dataset_id}'."
+        )
+    state = normalise_run_state(status.get("state", "unknown"))
+    if state != "ready":
+        raise ValueError(
+            f"Partition '{partition_name}' for dataset '{dataset_id}' is not "
+            f"ready. Current state: {state}"
+        )
+    label = status.get("artifact_file_prefix") or status.get("output_name")
+    if not label:
+        raise ValueError(
+            f"No output name found for partition '{partition_name}' of dataset "
+            f"'{dataset_id}'."
+        )
+    return label
+
+
+def find_image_file(
+    directory: str, stem: str, image_format: str | None = None
+) -> str:
+    """
+    Return the path of ``<stem>.<format>`` in a directory, trying the
+    preferred plot formats in order when no format is given.
+
+    Raises:
+    - FileNotFoundError: If no matching image exists.
+    """
+    suffixes = [image_format] if image_format else preferred_suffix_order("plot")
+    for suffix in suffixes:
+        path = os.path.join(directory, f"{stem}.{suffix}")
+        if os.path.isfile(path):
+            return path
+    raise FileNotFoundError(
+        f"No image found for '{stem}' with suffixes {suffixes} in directory "
+        f"'{directory}'."
+    )
+
+
+def get_partition_image_path(
+    dataset_id: str,
+    partition_name: str,
+    plot: str,
+    subset: list[str] | None = None,
+    key_map: dict[str, int | str] | None = None,
+    page: int | None = None,
+    image_format: str | None = None,
+) -> str:
+    """
+    Return the path of a static plot image written by the CLI.
+
+    Image locations follow the CLI output layout below each plot's dataset
+    artifact directory (``<label>`` is the partition's output name):
+
+    - tally: ``tally.plot.<fmt>``
+    - curve: ``<label>/<label>.sampling.EC_vs_OCn.<fmt>``, or
+      ``<label>/<label>.<page>.sampling.EC_vs_OCn.<fmt>`` when the CLI split
+      the curves over several images
+    - volcano: ``<label>/<label>.<TG1>_vs_<TG2>.volcano.<fmt>``
+
+    Volcano subsets are given as display labels and translated to the table
+    labels used in file names with ``key_map``, as for partition tables.
+
+    Parameters:
+    - dataset_id [str]: The dataset ID.
+    - partition_name [str]: The resolved partition ID.
+    - plot [str]: A plot name or alias (see ``IMAGE_PLOTS``).
+    - subset [list[str], optional]: The two subsets compared, for volcano plots.
+    - key_map [dict, optional]: Display label to table label map.
+    - page [int, optional]: 1-based image page for split curve plots.
+    - image_format [str, optional]: Image format; the preferred available
+      format is used if not given.
+
+    Raises:
+    - ValueError: If the request is invalid or the partition is not ready.
+    - FileNotFoundError: If the image does not exist.
+    """
+    plot = resolve_image_plot(plot)
+    if image_format is not None and image_format not in IMAGE_MEDIA_TYPES:
+        raise ValueError(
+            f"Invalid format '{image_format}'. Must be one of "
+            f"{sorted(IMAGE_MEDIA_TYPES)}."
+        )
+    spec = IMAGE_PLOTS[plot]
+    scope = spec["scope"]
+    if subset and scope != "subset":
+        raise ValueError(f"Plot '{plot}' does not take a subset.")
+    if page is not None and plot != "curve":
+        raise ValueError(f"Plot '{plot}' does not take a page.")
+
+    # Check the partition is ready even for dataset-wide plots so that an
+    # image is only served for a partition that exists.
+    label = get_partition_label(dataset_id, partition_name)
+    plot_dir = get_dataset_artifact_dir(dataset_id, spec["artifact_type"])
+
+    if scope == "dataset":
+        return find_image_file(plot_dir, "tally.plot", image_format)
+
+    plot_dir = os.path.join(plot_dir, label)
+    if scope == "partition":
+        if page is None:
+            try:
+                return find_image_file(
+                    plot_dir, f"{label}.sampling.EC_vs_OCn", image_format
+                )
+            except FileNotFoundError:
+                # Curves split over several images: default to the first.
+                page = 1
+        if page < 1:
+            raise ValueError("page must be 1 or greater.")
+        pattern = re.compile(
+            rf"^{re.escape(label)}\.(\d+)\.sampling\.EC_vs_OCn\.[A-Za-z]+$"
+        )
+        for name in sorted(os.listdir(plot_dir)) if os.path.isdir(plot_dir) else []:
+            if (match := pattern.match(name)) and int(match.group(1)) == page:
+                stem = name.rsplit(".", 1)[0]
+                return find_image_file(plot_dir, stem, image_format)
+        raise FileNotFoundError(
+            f"No curve image page {page} found in directory '{plot_dir}'."
+        )
+
+    if not subset or len(subset) != 2:
+        raise ValueError(f"Plot '{plot}' requires a subset of exactly two labels.")
+    table_subset = translate_keymap_fields(subset, key_map, reverse=True)
+    validate_partition_labels(
+        item for item in table_subset if item != REMAINDER_LABEL
+    )
+    if table_subset[0] == REMAINDER_LABEL:
+        raise ValueError(f"'{REMAINDER_LABEL}' may only be the second subset.")
+    stem = f"{label}.{'_vs_'.join(table_subset)}.volcano"
+    return find_image_file(plot_dir, stem, image_format)
+
+
 def list_partition_status_dirs(dataset_id: str) -> list:
     """
     Lists all partition status directories for a specific dataset.

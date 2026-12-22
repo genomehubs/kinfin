@@ -207,3 +207,33 @@ curl -X POST $API_URL/kinfin/datasets/table -d '{
 Use `"subset": ["Filarial", "remainder"]` for the `n16_vs_remainder` table.
 The `GET /kinfin/datasets/{dataset_id}/summary` endpoint takes the same map as
 a JSON-encoded `key_map` query parameter.
+
+## Static plot images
+
+`GET /kinfin/image/{partition_id}` serves the PNG (or SVG/PDF) plots written by
+the CLI. Use a `partition_id` from `/kinfin/partitions/resolve`, or `default`
+for the dataset's default partition. Errors are returned as JSON.
+
+| Query parameter | Description |
+| --- | --- |
+| `dataset_id` | Dataset id (required) |
+| `plot` | `tally`, `curve` or `volcano` (required). The legacy `/kinfin/plot` names `cluster-size-distribution` and `rarefaction-curve` are accepted for `tally` and `curve`. |
+| `subset` | The two subsets compared, for `volcano` only, as display labels. Repeat the parameter or separate the labels with a comma. As for partition tables, the second may be `remainder` and the order must match the CLI's. |
+| `key_map` | JSON key map, used to translate `subset` display labels to the table labels in file names |
+| `page` | 1-based page, for `curve` plots the CLI split over several images |
+| `format` | `png`, `svg` or `pdf`; defaults to the first available in that order |
+
+Images are read from each plot's directory in the dataset `artifacts` config,
+where `<label>` is the partition run's `artifact_file_prefix` or `output_name`:
+
+- `tally`: `<artifacts.tally>/tally.plot.<format>` (the same for every partition)
+- `curve`: `<artifacts.curve>/<label>/<label>.sampling.EC_vs_OCn.<format>`, or
+  `<label>.<page>.sampling.EC_vs_OCn.<format>` when split
+- `volcano`: `<artifacts.volcano>/<label>/<label>.<TG1>_vs_<TG2>.volcano.<format>`
+
+```bash
+curl -o volcano.png "$API_URL/kinfin/image/default?dataset_id=nematodes_v1.0&plot=volcano&subset=Filarial,Onchocercid&key_map=%7B%22Filarial%22%3A%22n16%22%2C%22Onchocercid%22%3A%22n15%22%7D"
+```
+
+The labels drawn inside an image (e.g. the curve legend) are those the CLI
+wrote; the `key_map` does not change them.
