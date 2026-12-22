@@ -29,6 +29,7 @@ from api.fileparsers import (
 from api.sessions import query_manager
 from api.utils import (
     DATASETS,
+    IMAGE_MEDIA_TYPES,
     REMAINDER_LABEL,
     acquire_partition_claim,
     build_dataset_init_command,
@@ -40,6 +41,7 @@ from api.utils import (
     get_common_artifact_path,
     get_dataset_artifact_root,
     get_partition_artifact_path,
+    get_partition_image_path,
     get_partition_status_dir,
     get_partition_status_path,
     initialising_status_is_active,
@@ -53,6 +55,7 @@ from api.utils import (
     read_status,
     release_partition_claim,
     resolve_dataset_path,
+    resolve_image_partition_id,
     run_cli_command,
     run_dataset_init_command,
     sort_and_paginate_result,
@@ -1646,6 +1649,94 @@ async def get_plot(
             ).model_dump(),
             status_code=500,
         )
+
+
+@router.get("/kinfin/image/{partition_id}")
+@limiter.limit(LIMIT_STANDARD)
+async def get_image(
+    request: Request,
+    partition_id: str,
+    dataset_id: str = Query(..., description="Dataset id"),
+    plot: str = Query(
+        ...,
+        description=(
+            "Plot to return: tally, curve or volcano (legacy names "
+            "cluster-size-distribution and rarefaction-curve are accepted)"
+        ),
+    ),
+    subset: Optional[List[str]] = Query(
+        default=None,
+        description=(
+            "The two subsets compared in a volcano plot, as display labels; "
+            "repeat the parameter or separate the labels with a comma"
+        ),
+    ),
+    key_map: Optional[str] = Query(
+        default=None,
+        description="JSON key map returned by /kinfin/partitions/resolve",
+    ),
+    page: Optional[int] = Query(
+        default=None,
+        description="1-based image page, for curve plots split over several images",
+    ),
+    image_format: Optional[str] = Query(
+        default=None,
+        alias="format",
+        description="Image format (png, svg or pdf); defaults to the first available",
+    ),
+):
+    """
+    Serve a static plot image written by the CLI for a partition.
+
+    ``partition_id`` is an ID from /kinfin/partitions/resolve, or ``default``
+    for the dataset's default partition. Errors are returned as JSON.
+    """
+
+    def error_response(message: str, error: str, status_code: int) -> JSONResponse:
+        return JSONResponse(
+            content=ResponseSchema(
+                status="error",
+                message=message,
+                error=error,
+                query=str(request.url),
+            ).model_dump(),
+            status_code=status_code,
+        )
+
+    try:
+        try:
+            partition_id = resolve_image_partition_id(dataset_id, partition_id)
+        except LookupError as e:
+            return error_response("Partition not found.", str(e), 404)
+
+        try:
+            parsed_key_map = parse_key_map_query(key_map)
+            # Accept both ?subset=a&subset=b and ?subset=a,b.
+            subsets = normalise_field_list(subset) or None
+            image_path = get_partition_image_path(
+                dataset_id=dataset_id,
+                partition_name=partition_id,
+                plot=plot,
+                subset=subsets,
+                key_map=parsed_key_map,
+                page=page,
+                image_format=image_format,
+            )
+        except LookupError as e:
+            return error_response("Partition not found.", str(e), 404)
+        except FileNotFoundError as e:
+            return error_response("Image not found.", str(e), 404)
+        except ValueError as e:
+            return error_response("Invalid image request.", str(e), 400)
+
+        suffix = os.path.splitext(image_path)[1].lstrip(".").lower()
+        return FileResponse(
+            image_path,
+            media_type=IMAGE_MEDIA_TYPES.get(suffix, "application/octet-stream"),
+            headers={"Content-Disposition": "inline"},
+        )
+    except Exception as e:
+        return error_response("Internal Server Error", str(e), 500)
 
 
 class PartitionResolveRequest(BaseModel):
