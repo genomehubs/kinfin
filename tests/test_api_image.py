@@ -10,6 +10,11 @@ SRC_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "src")
 sys.path.insert(0, SRC_DIR)
 os.environ.setdefault("RESULTS_BASE_DIR", "/tmp/kinfin_test_results")
 
+from api.utils import load_column_descriptions  # noqa: E402
+
+# Reserved partition labels (e.g. OC) are derived from the column descriptions.
+load_column_descriptions(os.path.join(SRC_DIR, "api", "column_descriptions.yaml"))
+
 PARTITION_ID = "804b707a77993f0b"
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8
 KEY_MAP = {"Filarial": "n16", "Onchocercid": "n15", "Outgroup": "out"}
