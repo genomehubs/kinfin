@@ -227,10 +227,88 @@ def load_column_registry(
     Returns:
     - dict[str, dict]: A dictionary containing the column registry for the specified table.
     """
-    tables = COLUMN_DESCRIPTIONS.get("tables", {})
+    tables = registry_tables()
     if table_name not in tables:
         raise ValueError(f"Table '{table_name}' not found in the column registry.")
     return tables[table_name]
+
+
+def registry_tables() -> dict[str, dict]:
+    """
+    Return the tables of the column registry, i.e. the partition-based CLI
+    output tables. Legacy session tables (``legacy: true``) are left out.
+    """
+    return {
+        name: table
+        for name, table in COLUMN_DESCRIPTIONS.get("tables", {}).items()
+        if not table.get("legacy", False)
+    }
+
+
+def legacy_code_to_column() -> dict[str, str]:
+    """
+    Return the map of 3-digit legacy column codes (e.g. ``"042"``) to column
+    names, used to select columns in the legacy session endpoints.
+
+    Raises:
+    - ValueError: If one code names different columns in different tables.
+    """
+    code_to_column: dict[str, str] = {}
+    for table in COLUMN_DESCRIPTIONS.get("tables", {}).values():
+        if not table.get("legacy", False):
+            continue
+        for column_name, details in table.get("columns", {}).items():
+            if (code := details.get("code")) is None:
+                continue
+            code = str(code)
+            if code_to_column.setdefault(code, column_name) != column_name:
+                raise ValueError(
+                    f"Legacy column code '{code}' names both "
+                    f"'{code_to_column[code]}' and '{column_name}'."
+                )
+    return code_to_column
+
+
+def column_description_rows(
+    table: str | None = None, file: str | None = None
+) -> list[dict]:
+    """
+    Return one row per described column, for /kinfin/column-descriptions.
+
+    Rows keep the fields of the former column_descriptions.json (``code``,
+    ``file``, ``name``, ``description``, ``alias``, ``isDefault``) and add
+    ``table``, ``legacy``, ``display_name``, ``aliases``, ``type`` and
+    ``always_visible``. ``name`` is the column name as written in the file.
+
+    Parameters:
+    - table [str, optional]: Only rows of this table.
+    - file [str, optional]: Only rows of the table read from this file pattern.
+    """
+    rows = []
+    for table_name, details in COLUMN_DESCRIPTIONS.get("tables", {}).items():
+        if table is not None and table_name != table:
+            continue
+        if file is not None and details.get("file") != file:
+            continue
+        for column_name, column in details.get("columns", {}).items():
+            code = column.get("code")
+            rows.append(
+                {
+                    "code": None if code is None else str(code),
+                    "file": details.get("file"),
+                    "name": column_name,
+                    "description": column.get("description", ""),
+                    "alias": column.get("display_alias", ""),
+                    "isDefault": bool(column.get("default_visible", False)),
+                    "table": table_name,
+                    "legacy": bool(details.get("legacy", False)),
+                    "display_name": column.get("name"),
+                    "aliases": list(column.get("aliases") or []),
+                    "type": column.get("type"),
+                    "always_visible": bool(column.get("always_visible", False)),
+                }
+            )
+    return rows
 
 
 def canonicalise_column_names(
@@ -384,7 +462,7 @@ def reserved_partition_labels() -> set[str]:
     reserved = {word.lower() for word in RESERVED_FIELD_KEYWORDS}
     reserved.update(token.lower() for token in CLI_PARTITION_COLUMN_TOKENS)
     names = set(KEY_MAP_LABEL_COLUMNS)
-    for table in COLUMN_DESCRIPTIONS.get("tables", {}).values():
+    for table in registry_tables().values():
         for column_name, details in table.get("columns", {}).items():
             names.add(column_name)
             names.update(details.get("aliases", []) or [])

@@ -32,6 +32,7 @@ from api.utils import (
     REMAINDER_LABEL,
     acquire_partition_claim,
     build_dataset_init_command,
+    column_description_rows,
     default_partition_config_rows,
     derive_default_partition_id,
     derive_run_status,
@@ -43,12 +44,12 @@ from api.utils import (
     get_partition_status_dir,
     get_partition_status_path,
     initialising_status_is_active,
+    legacy_code_to_column,
     normalise_field_list,
     normalise_run_state,
     parse_key_map_query,
     partition_claim_is_active,
     partition_selection_to_id,
-    read_json_file,
     read_run_status_file,
     read_status,
     release_partition_claim,
@@ -83,16 +84,6 @@ PAIRWISE_ANALYSIS_FILE = "pairwise_representation_test.txt"
 
 
 router = APIRouter()
-
-json_path = os.path.join(os.path.dirname(__file__), "column_descriptions.json")
-
-with open(json_path, "r") as f:
-    COLUMN_DESCRIPTIONS = json.load(f)
-
-# Create a quick lookup for code -> name mapping
-CODE_TO_COLUMN_NAME = {item["code"]: item["name"] for item in COLUMN_DESCRIPTIONS}
-CODE_TO_FILETYPE = {item["code"]: item["file"] for item in COLUMN_DESCRIPTIONS}
-
 
 def _expand_concat_codes(codes: List[str]) -> List[str]:
     """Expand concatenated 3-digit code strings into a list of 3-char tokens.
@@ -738,14 +729,7 @@ async def get_cluster_summary(
         # --- Flatten rows ---
         flat_result = {k: flatten_dict(v) for k, v in result.items()}
 
-        # --- Load descriptions once ---
-        current_dir = os.path.dirname(os.path.abspath(__file__))
-        descriptions_file_path = os.path.join(current_dir, "column_descriptions.json")
-        with open(descriptions_file_path, "r") as f:
-            column_descriptions = json.load(f)
-
-        code_to_column = {item["code"]: item["name"] for item in column_descriptions}
-        code_to_alias = {item["code"]: item.get("alias", item["name"]) for item in column_descriptions}
+        code_to_column = legacy_code_to_column()
         # CS_code is expected as concatenated 3-digit token strings (e.g. '001002')
 
         if CS_code:
@@ -762,20 +746,17 @@ async def get_cluster_summary(
 
             selected_columns: List[str] = []
             selected_set = set()
-            column_aliases = {}
 
             # First handle non-dynamic columns (no X)
             for code in CS_code:
                 name = code_to_column.get(code)
                 if not name:
                     continue
-                alias_template = code_to_alias.get(code, name)
                 if "X" not in name:
                     flat_name = name.replace(".", "_")
                     if flat_name not in selected_set:
                         selected_columns.append(flat_name)
                         selected_set.add(flat_name)
-                        column_aliases[flat_name] = alias_template
 
             # Then handle dynamic columns (with X)
             compiled_patterns = []
@@ -783,15 +764,12 @@ async def get_cluster_summary(
                 name = code_to_column.get(code)
                 if not name or "X" not in name:
                     continue
-                pat = re.compile("^" + name.replace("X", "(.+)") + "$")
-                compiled_patterns.append((pat, code_to_alias.get(code, name)))
+                compiled_patterns.append(re.compile("^" + name.replace("X", "(.+)") + "$"))
 
-            for key, (pat, alias_template) in itertools.product(all_keys_ordered, compiled_patterns):
-                m = pat.match(key)
-                if m and key not in selected_set:
+            for key, pat in itertools.product(all_keys_ordered, compiled_patterns):
+                if pat.match(key) and key not in selected_set:
                     selected_columns.append(key)
                     selected_set.add(key)
-                    column_aliases[key] = alias_template.replace("X", m.group(1))
 
             # Keep only selected columns; fill missing with "-"
             flat_result = {
@@ -1084,37 +1062,22 @@ async def get_column_descriptions_api(
     page: int = Query(1, ge=1),
     size: int = Query(40, ge=1, le=100),
     sort_by: str = Query(None, description="Comma-separated fields to sort by"),
-    sort_order: str = Query("asc", regex="^(asc|desc)$", description="Sort order: asc or desc"),
-    file: str = Query(None, description="Filter by file name"),
+    sort_order: str = Query("asc", pattern="^(asc|desc)$", description="Sort order: asc or desc"),
+    file: str = Query(None, description="Filter by file name pattern, e.g. *.cluster_summary.txt"),
+    table: str = Query(None, description="Filter by table name, e.g. summary or cluster_summary"),
 ):
+    """
+    List column descriptions from column_descriptions.yaml, one row per column.
+
+    Rows have ``code``, ``file``, ``name``, ``description``, ``alias`` and
+    ``isDefault`` (as before), plus ``table``, ``legacy``, ``display_name``,
+    ``aliases``, ``type`` and ``always_visible``. Legacy session tables come
+    first.
+    """
     try:
-        current_dir = os.path.dirname(os.path.abspath(__file__))
-        descriptions_file_path = os.path.join(current_dir, "column_descriptions.json")
-        column_data = await asyncio.to_thread(read_json_file, descriptions_file_path)
-    except FileNotFoundError as e:
-        LOGGER.error("Column descriptions file not found", exc_info=True)
-        return JSONResponse(
-            content=ResponseSchema(
-                status="error",
-                message="Column descriptions file not found",
-                query=str(request.url),
-                error=str(e),
-            ).model_dump(),
-            status_code=404,
-        )
-    except ValueError as e:
-        LOGGER.error("Error parsing column descriptions file", exc_info=True)
-        return JSONResponse(
-            content=ResponseSchema(
-                status="error",
-                message="Error parsing column descriptions file",
-                query=str(request.url),
-                error=str(e),
-            ).model_dump(),
-            status_code=422,
-        )
+        column_data = column_description_rows(table=table, file=file)
     except Exception as e:
-        LOGGER.error("Error fetching column descriptions", exc_info=True)
+        LOGGER.error("Error reading column descriptions", exc_info=True)
         return JSONResponse(
             content=ResponseSchema(
                 status="error",
@@ -1125,8 +1088,6 @@ async def get_column_descriptions_api(
             status_code=500,
         )
 
-    if file:
-        column_data = [row for row in column_data if row.get("file") == file]
     data_dict = {str(i): row for i, row in enumerate(column_data)}
 
     paginated_data_dict, total_pages = sort_and_paginate_result(
@@ -1193,12 +1154,7 @@ async def get_attribute_summary(
                 status_code=400,
             )
 
-        # ---- Load mapping file ----
-        current_dir = os.path.dirname(os.path.abspath(__file__))
-        descriptions_file_path = os.path.join(current_dir, "column_descriptions.json")
-        with open(descriptions_file_path, "r") as f:
-            column_descriptions = json.load(f)
-        code_to_column = {item["code"]: item["name"] for item in column_descriptions}
+        code_to_column = legacy_code_to_column()
 
         # ---- Read attribute file ----
         filename = f"{attribute}/{attribute}.{ATTRIBUTE_METRICS_FILENAME}"
@@ -1358,12 +1314,8 @@ async def get_cluster_metrics(
                 status_code=400,
             )
 
-        # ---- Load column descriptions (for CM_code) ----
-        current_dir = os.path.dirname(os.path.abspath(__file__))
-        descriptions_file_path = os.path.join(current_dir, "column_descriptions.json")
-        with open(descriptions_file_path, "r") as f:
-            column_descriptions = json.load(f)
-        code_to_column = {item["code"]: item["name"] for item in column_descriptions}
+        # ---- Legacy column codes (for CM_code) ----
+        code_to_column = legacy_code_to_column()
 
         # ---- Parse cluster metrics file (already formatted & flat) ----
         filename = f"{attribute}/{attribute}.{taxon_set}.{CLUSTER_METRICS_FILENAME}"
